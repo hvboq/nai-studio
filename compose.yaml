@@ -1,0 +1,14 @@
+services:
+  nai-studio:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NAI_STUDIO_PORT:-3210}:${NAI_STUDIO_PORT:-3210}"
+    environment:
+      NAI_STUDIO_PORT: ${NAI_STUDIO_PORT:-3210}
+    volumes:
+      - nai-studio-data:/app/data
+
+volumes:
+  nai-studio-data:

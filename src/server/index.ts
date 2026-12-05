@@ -21,6 +21,7 @@ import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from '
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+export const HOST = process.env.NAI_STUDIO_HOST?.trim() || '127.0.0.1';
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
 export const DATA_DIR = process.env.NAI_STUDIO_DATA_DIR ?? path.join(ROOT, 'data');
 const PKG_VERSION = (() => { try { return (JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as { version?: string }).version ?? '0.3.3'; } catch { return '0.3.3'; } })();
@@ -284,7 +285,8 @@ function acquireServerLock(dir:string){
   mkdirSync(dir,{recursive:true});const file=path.join(dir,'server.lock'),value=JSON.stringify({pid:process.pid,instance:randomBytes(16).toString('hex')});
   if(existsSync(file)){
     let alive=true;
-    try{const pid=JSON.parse(readFileSync(file,'utf8')).pid;if(!Number.isInteger(pid)||pid<1)throw new Error('invalid');try{process.kill(pid,0);}catch(error){alive=(error as NodeJS.ErrnoException).code!=='ESRCH';}}
+    // Container restarts can reuse the same PID (e.g. PID 1) after SIGKILL.
+    try{const pid=JSON.parse(readFileSync(file,'utf8')).pid;if(!Number.isInteger(pid)||pid<1)throw new Error('invalid');if(pid===process.pid)alive=false;else try{process.kill(pid,0);}catch(error){alive=(error as NodeJS.ErrnoException).code!=='ESRCH';}}
     catch{alive=Date.now()-statSync(file).mtimeMs<30000;}
     if(alive)throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
     try{unlinkSync(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
@@ -299,7 +301,7 @@ export function startServer(){
   const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void studio.close().then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown()});}catch(error){void studio.close();store.close();release();throw error;}
-  const server=app.listen(PORT,'127.0.0.1',()=>console.log(`Nyoru Studio http://127.0.0.1:${PORT}`));
+  const server=app.listen(PORT,HOST,()=>console.log(`Nyoru Studio http://${HOST==='0.0.0.0'?'127.0.0.1':HOST}:${PORT}`));
   server.on('error',e=>{console.error(e instanceof Error?e.message:'서버를 시작하지 못했습니다.');shutdown(1);});
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());
   return {server,studio,store};
