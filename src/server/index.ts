@@ -17,7 +17,7 @@ import { inspectPromptPlan } from './prompt-policy.js';
 import { getAssetForEdit, importEditedAsset } from './codex-repair.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
-import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
+import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema, validateLlmBaseUrlError } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -41,7 +41,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   const tokenPath=path.join(studio.store.dataDir,'mcp-token');
   const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
   if(!options.automationToken&&!existsSync(tokenPath))writeFileSync(tokenPath,automationToken,{mode:0o600,flag:'wx'});
-  const llmAgent=options.llmAgent??new LlmAgentManager();
+  const llmAgent=options.llmAgent??new LlmAgentManager({selfPort:options.port});
   const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent));
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
@@ -119,8 +119,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
   // Browser-only built-in Direct API AI Agent endpoints (strictly isolated from external MCP & /automation).
   app.get('/api/llm/profiles',(_req,res)=>res.json(studio.store.listLlmProfiles()));
-  app.post('/api/llm/profiles',(req,res)=>res.status(201).json(studio.store.addLlmProfile(llmProfileCreateSchema.parse(req.body))));
-  app.patch('/api/llm/profiles/:id',(req,res)=>res.json(studio.store.updateLlmProfile(String(req.params.id),llmProfilePatchSchema.parse(req.body))));
+  app.post('/api/llm/profiles',(req,res)=>{const spec=llmProfileCreateSchema.parse(req.body);if(options.port!==undefined){const err=validateLlmBaseUrlError(spec.baseUrl,options.port);if(err)throw new StudioError(err,400);}res.status(201).json(studio.store.addLlmProfile(spec));});
+  app.patch('/api/llm/profiles/:id',(req,res)=>{const patch=llmProfilePatchSchema.parse(req.body);if(options.port!==undefined&&patch.baseUrl!==undefined){const err=validateLlmBaseUrlError(patch.baseUrl,options.port);if(err)throw new StudioError(err,400);}res.json(studio.store.updateLlmProfile(String(req.params.id),patch));});
   app.delete('/api/llm/profiles/:id',(req,res)=>{studio.store.deleteLlmProfile(String(req.params.id));res.json({ok:true});});
   app.post('/api/llm/profiles/:id/test',async(req,res)=>res.json(await llmAgent.testProfile(studio,String(req.params.id))));
   app.get('/api/llm/runs',(_req,res)=>res.json(llmAgent.listRuns(studio)));

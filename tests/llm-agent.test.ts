@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Express } from 'express';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp, runAutomation } from '../src/server/index.js';
-import { LlmAgentManager } from '../src/server/llm-agent.js';
+import { BLOCKED_LLM_METADATA_HOSTS, LlmAgentManager, validateLlmBaseUrlError } from '../src/server/llm-agent.js';
 import { mechanicalPlan } from './helpers.js';
 import type { GuideModule, LlmProfile, LlmRunState } from '../src/shared/types.js';
 
@@ -589,6 +590,307 @@ test('A-to-Z chat mode prepends custom top system prompt, runs full Studio tools
     assert.equal(listAfter.some(r => r.id === started.id), false);
   } finally {
     globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('validateLlmBaseUrlError blocks metadata, link-local, unspecified, credentials, and self-port loopback edge cases while allowing Ollama, LAN, and external HTTPS', () => {
+  assert.ok(BLOCKED_LLM_METADATA_HOSTS.has('169.254.169.254'));
+  assert.ok(BLOCKED_LLM_METADATA_HOSTS.has('fd00:ec2::254'));
+  assert.ok(BLOCKED_LLM_METADATA_HOSTS.has('metadata.google.internal'));
+  assert.ok(BLOCKED_LLM_METADATA_HOSTS.has('metadata.goog'));
+  assert.ok(BLOCKED_LLM_METADATA_HOSTS.has('metadata.azure.com'));
+
+  // Allowed external HTTPS, local Ollama / loopback on non-self port, and LAN private hosts
+  const allowedUrls = [
+    'https://api.openai.com/v1',
+    'https://generativelanguage.googleapis.com/v1beta',
+    'https://api.anthropic.com/v1',
+    'http://127.0.0.1:11434/v1',
+    'http://localhost:11434/v1',
+    'http://ollama.localhost:11434/v1',
+    'http://localhost.:11434/v1',
+    'http://127.0.0.1.:11434/v1',
+    'http://[::1]:11434/v1',
+    'http://[::ffff:127.0.0.1]:11434/v1',
+    'http://[::ffff:7f00:1]:11434/v1',
+    'http://2130706433:11434/v1',
+    'http://192.168.1.50:11434/v1',
+    'http://10.0.0.25:8000/v1',
+    'http://172.16.0.10:11434/v1',
+  ];
+  for (const url of allowedUrls) {
+    assert.equal(validateLlmBaseUrlError(url, 3210), null, `Expected allowed URL: ${url}`);
+  }
+
+  // Blocked protocols and embedded credentials
+  const invalidSchemeOrCreds = [
+    'ftp://api.openai.com/v1',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'not-a-url',
+    'https://user:pass@api.openai.com/v1',
+    'http://user@127.0.0.1:11434/v1',
+    'http://:pass@127.0.0.1:11434/v1',
+  ];
+  for (const url of invalidSchemeOrCreds) {
+    assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked URL: ${url}`);
+  }
+
+  // Blocked unspecified addresses (IPv4, IPv6, IPv4-mapped IPv6, numeric/hex)
+  const unspecifiedUrls = [
+    'http://0.0.0.0/v1',
+    'http://0.0.0.0:11434/v1',
+    'http://0.0.0.1:11434/v1',
+    'http://0/v1',
+    'http://0x0/v1',
+    'http://[::]/v1',
+    'http://[::]:11434/v1',
+    'http://[0:0:0:0:0:0:0:0]:11434/v1',
+    'http://[::ffff:0.0.0.0]/v1',
+    'http://[::ffff:0:0]/v1',
+    'http://[::ffff:0.0.0.0]:11434/v1',
+  ];
+  for (const url of unspecifiedUrls) {
+    assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked unspecified URL: ${url}`);
+  }
+
+  // Blocked cloud metadata hosts (canonical, uppercase, trailing-dot, numeric/hex/octal, IPv6 IMDS prefix)
+  const metadataUrls = [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://169.254.169.254./latest/meta-data/',
+    'http://169.254.169.254../latest/meta-data/',
+    'http://2852039166/latest/meta-data/',
+    'http://0xa9fea9fe/latest/meta-data/',
+    'http://0xa9fea9fe../latest/meta-data/',
+    'http://0251.0376.0251.0376/latest/meta-data/',
+    'http://metadata.google.internal/computeMetadata/v1/',
+    'http://metadata.google.internal./computeMetadata/v1/',
+    'http://METADATA.GOOGLE.INTERNAL../computeMetadata/v1/',
+    'http://sub.metadata.google.internal/computeMetadata/v1/',
+    'http://metadata.goog/',
+    'http://metadata.goog./',
+    'http://metadata.azure.com/metadata/instance',
+    'http://metadata.azure.com./metadata/instance',
+    'http://[fd00:ec2::254]/latest/meta-data/',
+    'http://[fd00:ec2::1]/v1',
+    'http://[fd00:0ec2::254]/latest/meta-data/',
+  ];
+  for (const url of metadataUrls) {
+    assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked metadata URL: ${url}`);
+  }
+
+  // Blocked IPv4 and IPv6 link-local ranges (including IPv4-mapped IPv6 forms)
+  const linkLocalUrls = [
+    'http://169.254.0.1/v1',
+    'http://169.254.170.2/v2/credentials',
+    'http://[::ffff:169.254.169.254]/v1',
+    'http://[::ffff:a9fe:a9fe]/v1',
+    'http://[::ffff:169.254.0.1]/v1',
+    'http://[::ffff:a9fe:1]/v1',
+    'http://[fe80::1]/v1',
+    'http://[fe9f::1]/v1',
+    'http://[febf:ffff::1]/v1',
+  ];
+  for (const url of linkLocalUrls) {
+    assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked link-local URL: ${url}`);
+  }
+
+  // Blocked loopback requests targeting Nyoru Studio's own server port (canonical, trailing-dot, numeric/hex/octal, IPv6, IPv4-mapped IPv6)
+  const selfPortLoopbackUrls = [
+    'http://127.0.0.1:3210/v1',
+    'http://127.0.0.1.:3210/v1',
+    'http://127.0.0.1..:3210/v1',
+    'http://127.1:3210/v1',
+    'http://127.42.0.1:3210/v1',
+    'http://2130706433:3210/v1',
+    'http://0x7f000001:3210/v1',
+    'http://0x7f000001.:3210/v1',
+    'http://0177.0.0.1:3210/v1',
+    'http://0177.0.0.1..:3210/v1',
+    'http://localhost:3210/v1',
+    'http://localhost.:3210/v1',
+    'http://LOCALHOST..:3210/v1',
+    'http://app.localhost:3210/v1',
+    'http://app.localhost.:3210/v1',
+    'http://[::1]:3210/v1',
+    'http://[::ffff:127.0.0.1]:3210/v1',
+    'http://[::ffff:7f00:1]:3210/v1',
+    'http://[::ffff:7f12:3456]:3210/v1',
+  ];
+  for (const url of selfPortLoopbackUrls) {
+    assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked self-port loopback URL: ${url}`);
+  }
+
+  // Custom NAI_STUDIO_PORT and implicit default port handling
+  const prevPort = process.env.NAI_STUDIO_PORT;
+  try {
+    process.env.NAI_STUDIO_PORT = '4567';
+    assert.ok(validateLlmBaseUrlError('http://localhost.:4567/v1'));
+    assert.ok(validateLlmBaseUrlError('http://[::ffff:7f00:1]:4567/v1'));
+    assert.equal(validateLlmBaseUrlError('http://127.0.0.1:3210/v1'), null);
+
+    process.env.NAI_STUDIO_PORT = '80';
+    assert.ok(validateLlmBaseUrlError('http://127.0.0.1/v1'));
+    assert.ok(validateLlmBaseUrlError('http://localhost./v1'));
+  } finally {
+    if (prevPort === undefined) delete process.env.NAI_STUDIO_PORT;
+    else process.env.NAI_STUDIO_PORT = prevPort;
+  }
+});
+
+test('LLM profile routes, outbound requests, and redirect:error enforce SSRF protections end-to-end', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-ssrf-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio, { port: 3210, llmAgent: new LlmAgentManager({ retryDelaysMs: [5, 5], selfPort: 3210 }) });
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  // Local HTTP server that responds with a 302 redirect to cloud metadata
+  let redirectServerHits = 0;
+  const redirectServer = createServer((_req, res) => {
+    redirectServerHits++;
+    res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+    res.end();
+  });
+  redirectServer.listen(0, '127.0.0.1');
+  await once(redirectServer, 'listening');
+  const redirectPort = (redirectServer.address() as AddressInfo).port;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+
+    // 1. POST /api/llm/profiles rejects SSRF targets
+    for (const badUrl of [
+      'http://metadata.google.internal./computeMetadata/v1/',
+      'http://[::ffff:169.254.169.254]/v1',
+      'http://[::ffff:a9fe:a9fe]/v1',
+      'http://0x7f000001:3210/v1',
+      'http://localhost.:3210/v1',
+      'http://0.0.0.0:11434/v1',
+      'https://user:pass@api.openai.com/v1',
+    ]) {
+      const res = await origFetch(`${baseUrl}/api/llm/profiles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+        body: JSON.stringify({ name: 'Bad', provider: 'openai-compatible', baseUrl: badUrl, model: 'test', apiKey: '' }),
+      });
+      assert.equal(res.status, 400, `Expected 400 on POST for ${badUrl}`);
+    }
+
+    // 2. POST allows local Ollama preset & external HTTPS, and PATCH rejects unsafe updates
+    const ollamaRes = await origFetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ name: 'Ollama', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', apiKey: '' }),
+    });
+    assert.equal(ollamaRes.status, 201);
+    const ollamaProfile = await ollamaRes.json() as LlmProfile;
+
+    const badPatch = await origFetch(`${baseUrl}/api/llm/profiles/${ollamaProfile.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ baseUrl: 'http://[::ffff:7f00:1]:3210/v1' }),
+    });
+    assert.equal(badPatch.status, 400);
+
+    // 3. Defense-in-depth: pre-existing unsafe profile in SQLite is still blocked before fetch on testProfile & startRun
+    const persistedUnsafe = store.addLlmProfile({
+      name: 'LegacyUnsafe',
+      provider: 'openai-compatible',
+      baseUrl: 'http://metadata.google.internal./v1',
+      model: 'gpt-test',
+      apiKey: 'sk-test-1234',
+    });
+    let outboundFetchCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      outboundFetchCalls++;
+      return new Response('should not be reached', { status: 200 });
+    }) as typeof fetch;
+
+    const testUnsafe = await origFetch(`${baseUrl}/api/llm/profiles/${persistedUnsafe.id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(testUnsafe.status, 400);
+    assert.equal(outboundFetchCalls, 0);
+
+    const runUnsafe = await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: persistedUnsafe.id, mode: 'chat', instruction: 'hello' }),
+    });
+    assert.equal(runUnsafe.status, 400);
+    assert.equal(outboundFetchCalls, 0);
+
+    // 4. Outbound provider fetches set redirect: 'error' across all three providers
+    const observedRedirects: Array<RequestRedirect | undefined> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      observedRedirects.push(init?.redirect);
+      if (url.includes('mock-gem.example')) {
+        return new Response(JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'OK' }] } }] }), { status: 200 });
+      }
+      if (url.includes('mock-ant.example')) {
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'OK' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }), { status: 200 });
+    }) as typeof fetch;
+
+    const pOpenai = store.addLlmProfile({ name: 'O', provider: 'openai-compatible', baseUrl: 'https://mock-oai.example/v1', model: 'm', apiKey: '' });
+    const pGem = store.addLlmProfile({ name: 'G', provider: 'gemini', baseUrl: 'https://mock-gem.example/v1beta', model: 'm', apiKey: '' });
+    const pAnt = store.addLlmProfile({ name: 'A', provider: 'anthropic', baseUrl: 'https://mock-ant.example/v1', model: 'm', apiKey: '' });
+    for (const p of [pOpenai, pGem, pAnt]) {
+      const r = await origFetch(`${baseUrl}/api/llm/profiles/${p.id}/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+        body: '{}',
+      });
+      assert.equal(r.status, 200);
+    }
+    assert.deepEqual(observedRedirects, ['error', 'error', 'error']);
+
+    // 5. Real HTTP 302 redirect is rejected immediately (no redirect followed, no retries)
+    globalThis.fetch = origFetch;
+    const redirectProfile = store.addLlmProfile({
+      name: 'RedirectTest',
+      provider: 'openai-compatible',
+      baseUrl: `http://127.0.0.1:${redirectPort}/v1`,
+      model: 'm',
+      apiKey: '',
+    });
+    const redirectTestRes = await origFetch(`${baseUrl}/api/llm/profiles/${redirectProfile.id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(redirectTestRes.status, 400);
+    const redirectErr = await redirectTestRes.json() as { error: string };
+    assert.match(redirectErr.error, /리다이렉트/);
+    assert.equal(redirectServerHits, 1);
+
+    // Also verify run execution does not retry blocked redirects
+    const redirectRunRes = await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: redirectProfile.id, mode: 'chat', instruction: 'test redirect' }),
+    });
+    assert.equal(redirectRunRes.status, 201);
+    const redirectRun = await redirectRunRes.json() as LlmRunState;
+    const redirectDone = await waitForRunDone(baseUrl, redirectRun.id);
+    assert.equal(redirectDone.status, 'failed');
+    assert.match(redirectDone.error ?? '', /리다이렉트/);
+    assert.equal(redirectServerHits, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => redirectServer.close(() => resolve()));
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
