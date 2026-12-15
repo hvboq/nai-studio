@@ -7,7 +7,7 @@ const makeIdentityPart = () => z.object({ description: makeDesignText(), tags: m
 
 export const text = makeText();
 export const name = makeName();
-export const folderIdSchema = z.string().uuid().nullable();
+export const folderIdSchema = z.uuid().nullable();
 export const folderSchema = z.object({ name: makeName() }).strict();
 export const folderListSchema = z.object({ folderId: folderIdSchema.optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() }).strict();
 export const moveProjectsSchema = z.object({ projectIds: z.array(makeName()).min(1).max(10000), folderId: folderIdSchema }).strict();
@@ -17,15 +17,23 @@ const makeSeed = () => z.number().int().min(0).max(4294967295);
 
 export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
-export const settingsSchema = z.object({
-  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false), allowMcpAgentCall: z.boolean().default(false), agentSystemPrompt: makeText().optional(),
+const settingsBaseShape = {
+  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean(), allowMcpAgentCall: z.boolean(), agentSystemPrompt: makeText().optional(),
   model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent','custom','ai']), backgroundPrompt: makeText().optional(),
   width: makeDimension(), height: makeDimension(),
-  steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1).default(0), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
+  steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
   seed: makeSeed().nullable(), delayMs: z.number().int().min(1000).max(600000),
   autoSwitchAccounts: z.boolean(), minQuotaPercent: z.number().min(0).max(100), allowAnlas: z.boolean(),
   exportQuality: z.number().int().min(1).max(100), exportMaxSide: z.number().int().min(0).max(8192),
   githubRepo: z.string().trim().max(200).optional()
+};
+export const settingsPatchSchema = z.object(settingsBaseShape).strict().partial();
+export const styleGenerationSchema = z.object(settingsBaseShape).omit({ stylePrompt: true, qualityPrompt: true, suffixPrompt: true, negativePrompt: true }).strict().partial();
+export const settingsSchema = z.object({
+  ...settingsBaseShape,
+  allowAiStyleEdit: z.boolean().default(false),
+  allowMcpAgentCall: z.boolean().default(false),
+  cfgRescale: z.number().min(0).max(1).default(0),
 }).strict();
 export const referenceSchema = z.object({ assetId: makeName(), enabled: z.boolean(), strength: z.number().min(0).max(5), fidelity: z.number().min(0).max(1), mode: z.enum(['character','style','character&style','outfit']), preferSameOutfit: z.boolean().optional() }).strict();
 export const projectCreateSchema = z.object({ name: makeName(), exportName: makeName().optional(), folderId: folderIdSchema.optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional() }).strict();

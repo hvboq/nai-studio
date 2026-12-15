@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { NovelAIError } from '../src/server/novelai.js';
+import { styleGenerationSchema } from '../src/server/validation.js';
 import type { Asset, Job, Project } from '../src/shared/types.js';
 import { mechanicalPlan } from './helpers.js';
 
@@ -288,4 +289,17 @@ test('API tokens are encrypted at rest and omitted from all public state', async
     assert.equal((await readFile(path.join(dir, filename))).includes(Buffer.from(token)), false, `${filename} contains plaintext token`);
   }
   assert.throws(() => store.addAccount('중복', token));
+});
+
+test('partial saveSettings and styleGenerationSchema preserve boolean and numeric fields that have schema defaults', async t => {
+  const { store, studio } = await harness(t);
+  studio.saveSettings({ allowAiStyleEdit: true, allowMcpAgentCall: true, cfgRescale: 0.25 });
+  const updated = studio.saveSettings({ stylePrompt: 'new artist style' });
+  assert.equal(updated.allowAiStyleEdit, true);
+  assert.equal(updated.allowMcpAgentCall, true);
+  assert.equal(updated.cfgRescale, 0.25);
+  assert.equal(store.settings.allowAiStyleEdit, true);
+  assert.equal(store.settings.allowMcpAgentCall, true);
+  assert.equal(store.settings.cfgRescale, 0.25);
+  assert.deepEqual(styleGenerationSchema.parse({ model: 'v5-full' }), { model: 'v5-full' });
 });

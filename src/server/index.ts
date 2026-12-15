@@ -9,7 +9,7 @@ import { z, ZodError } from 'zod';
 import { Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule } from '../shared/types.js';
-import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, settingsSchema, styleGenerationSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designStatus } from './design.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
@@ -105,7 +105,6 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.get('/api/update-check',async(req,res)=>res.json(await checkGithubUpdate(ROOT,studio.store.settings.githubRepo,req.query.force==='1')));
   app.post('/api/update-apply',async(_req,res)=>res.json(await applyGithubUpdate(ROOT,studio.store.settings.githubRepo)));
   app.post('/api/styles/:id/apply',(req,res)=>res.json(studio.applyStyle(String(req.params.id))));
-  const styleGenerationSchema=settingsSchema.omit({stylePrompt:true,qualityPrompt:true,suffixPrompt:true,negativePrompt:true}).partial();
   app.post('/api/styles',(req,res)=>{const spec=z.object({name,stylePrompt:z.string(),qualityPrompt:z.string(),suffixPrompt:z.string(),negativePrompt:z.string(),generation:styleGenerationSchema.optional()}).strict().parse(req.body);res.json(studio.store.put('styles',{...spec,id:randomBytes(16).toString('hex')}));});
   app.delete('/api/styles/:id',(req,res)=>{studio.store.remove('styles',String(req.params.id));res.json({ok:true});});
   app.post('/api/modules',(req,res)=>{const spec=z.object({name,description:z.string().max(1000).optional(),content:z.string().max(100000),enabled:z.boolean().optional()}).strict().parse(req.body);const ts=new Date().toISOString();res.status(201).json(studio.store.put<GuideModule>('modules',{id:randomBytes(16).toString('hex'),name:spec.name,description:spec.description?.trim()??'',content:spec.content,enabled:spec.enabled??true,builtin:false,createdAt:ts,updatedAt:ts}));});

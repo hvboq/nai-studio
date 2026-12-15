@@ -194,7 +194,7 @@ function assertSafeLlmBaseUrl(rawUrl: string, selfPort?: number): void {
 
 const llmBaseUrlSchema = z.string().trim().min(1).max(500).superRefine((v, ctx) => {
   const err = validateLlmBaseUrlError(v);
-  if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, message: err });
+  if (err) ctx.addIssue({ code: 'custom', message: err });
 });
 
 export const llmProfileCreateSchema = z.object({
