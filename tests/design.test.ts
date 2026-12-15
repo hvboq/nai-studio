@@ -6,8 +6,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/server/store.js';
 import { Studio, composePrompt } from '../src/server/studio.js';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from '../src/server/design.js';
-import type { Job } from '../src/shared/types.js';
+import { DEFAULT_SETTINGS, type Asset, type Job, type StudioState } from '../src/shared/types.js';
+import { isOutdatedAsset } from '../src/ui/DesignPanel.js';
+import { ReferenceDialog } from '../src/ui/ReferenceDialog.js';
+import { Inspector } from '../src/ui/Inspector.js';
 import { mechanicalPlan } from './helpers.js';
 
 async function harness(t: TestContext) {
@@ -329,4 +334,77 @@ test('detached preset omits shared character tags, natural language, and charact
     detachCharacterDesign: true,
   });
   assert.equal(studio.enqueue({ projectIds: [emptyChar.id], presetIds: [detachedOnly.id] }).queued, 1);
+});
+
+test('isOutdatedAsset does not mark freshly generated detached preset images as outdated', async t => {
+  const { studio, store } = await harness(t);
+  studio.saveSettings({ model: 'v5-full', stylePrompt: 'my-style', qualityPrompt: 'my-quality' });
+  const project = studio.createProject({
+    name: '독립 배지 테스트',
+    characterTags: '1girl, black jacket, white shirt',
+    characterNaturalLanguage: 'Her dark uniform jacket hangs cleanly.',
+  });
+  const preset = studio.updatePreset(project.id, project.presets[0]!.id, {
+    prompt: '1girl, swimsuit, beach',
+    naturalLanguage: 'She stands barefoot on warm sand.',
+    detachCharacterDesign: true,
+  });
+  const latestProject = studio.project(project.id);
+  const composed = composePrompt(store.settings, latestProject, preset);
+  const asset: Asset = {
+    id: 'asset-detached-1',
+    projectId: latestProject.id,
+    presetId: preset.id,
+    filename: 'neutral.png',
+    mime: 'image/png',
+    width: 832,
+    height: 1216,
+    size: 1024,
+    createdAt: new Date().toISOString(),
+    kind: 'generated',
+    url: '/assets-store/asset-detached-1.png',
+    generation: { prompt: composed.prompt, negativePrompt: composed.negativePrompt, seed: 1, settings: store.settings },
+  };
+  assert.equal(isOutdatedAsset(asset, latestProject, preset), false);
+
+  // Changing the detached preset's own prompt DOES make it outdated
+  const editedPreset = { ...preset, prompt: '1girl, sundress, park' };
+  assert.equal(isOutdatedAsset(asset, latestProject, editedPreset), true);
+
+  // Non-detached preset still flags outdated when characterTags changed
+  const normalPreset = { ...preset, detachCharacterDesign: false };
+  assert.equal(isOutdatedAsset(asset, latestProject, normalPreset), true);
+});
+
+test('ReferenceDialog and Inspector resolve per-character stylePresetId settings instead of global defaults', async t => {
+  const { studio, store } = await harness(t);
+  studio.saveSettings({ model: 'v4.5-full', background: 'white', width: 832, height: 1216, allowAnlas: false });
+  const style = store.put('styles', {
+    id: 'style-char-v5-ui',
+    name: 'V5 전용 화풍',
+    stylePrompt: 'artist:v5',
+    qualityPrompt: '',
+    suffixPrompt: '',
+    negativePrompt: '',
+    generation: { model: 'v5-full', background: 'ai', width: 1024, height: 1024, allowAnlas: true },
+  });
+  const created = studio.createProject({ name: '화풍 UI 테스트', characterTags: '1girl' });
+  const project = studio.updateProject(created.id, { stylePresetId: style.id });
+  const preset = project.presets[0]!;
+  const state: StudioState = { ...store.state(), settings: { ...DEFAULT_SETTINGS, model: 'v4.5-full', background: 'white', width: 832, height: 1216, allowAnlas: false } };
+
+  const refHtml = renderToStaticMarkup(React.createElement(ReferenceDialog, {
+    project, state, refresh: async () => {}, onClose: () => {},
+  }));
+  assert.ok(refHtml.includes('V5 full'), 'ReferenceDialog should display the character style preset model (V5 full)');
+  assert.equal(refHtml.includes('V4.5 full'), false);
+
+  const inspectorHtml = renderToStaticMarkup(React.createElement(Inspector, {
+    project, preset, state, refresh: async () => {},
+    onRequestGenerate: async () => {}, onOpenReferences: () => {}, onOpenRollback: () => {},
+    onEdit: () => {}, onPresetDeleted: () => {}, onClose: () => {},
+  }));
+  assert.ok(inspectorHtml.includes('추천 기본 (1024×1024)'), 'Inspector PresetForm should display effective character style dimensions');
+  assert.ok(inspectorHtml.includes('고해상도 허용됨'), 'Inspector PresetForm should reflect effective allowAnlas');
+  assert.ok(inspectorHtml.includes('AI 지정’으로 설정되어 있어요'), 'Inspector PresetForm should reflect effective AI background mode');
 });

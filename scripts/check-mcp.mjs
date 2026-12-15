@@ -67,7 +67,7 @@ try {
 
   const toolList = await client.listTools({}, { timeout: 10000 });
   const expected = [
-    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'set_preset_seed', 'update_style_prompts',
+    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
     'list_modules', 'read_module', 'run_studio_agent',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
     'resume_generation', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
@@ -129,8 +129,9 @@ try {
     // Deliberately repeated protocol fixture, not evidence of creative quality.
     presets:project.presets.map(preset=>({key:preset.key,label:preset.label,prompt:'smile, looking at viewer',interpretation:`${preset.label} 표현을 저장하는 테스트용 설명.`})),
   };
-  await rejected('apply_character_plan',{...plan,presets:plan.presets.slice(0,1)});
-  assert.equal(studio.project(project.id).characterTags,'');
+  await rejected('apply_character_plan', { ...plan, presets: [] });
+  await rejected('apply_character_plan', { ...plan, design: undefined });
+  assert.equal(studio.project(project.id).characterTags, '');
   const planned = await success('apply_character_plan', plan);
   assert.match(planned.characterTags,/pink hair, short hair, bob cut/);
   assert.match(planned.characterTags,/black jacket, white shirt/);
@@ -211,7 +212,7 @@ try {
   await client.close();
   client = undefined;
   assert.equal((await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) })).status, 200, 'closing MCP leaves the independent local server alive');
-  console.log('MCP smoke check passed: 22 tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, image edit handoff and preserved originals, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.');
+  console.log(`MCP smoke check passed: ${expected.length} tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, image edit handoff and preserved originals, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.`);
 } finally {
   await client?.close().catch(() => {});
   await transport?.close().catch(() => {});

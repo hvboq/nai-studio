@@ -26,9 +26,10 @@ export function useDesignState(project?: Project, model?: Model) {
 
 export function isOutdatedAsset(asset: Asset | undefined, project: Project, preset: Preset) {
   if (!asset?.generation) return !!asset?.stale;
-  return !!asset.stale || (!!project.characterTags.trim() && !asset.generation.prompt.includes(project.characterTags))
+  const detached = Boolean(preset.detachCharacterDesign);
+  return !!asset.stale || (!detached && !!project.characterTags.trim() && !asset.generation.prompt.includes(project.characterTags))
     || (!!preset.prompt.trim() && !asset.generation.prompt.includes(preset.prompt))
-    || (asset.generation.settings.model.startsWith('v5') && [project.characterNaturalLanguage, preset.naturalLanguage].some(value => !!value?.trim() && !asset.generation!.prompt.includes(value)));
+    || (asset.generation.settings.model.startsWith('v5') && [detached ? undefined : project.characterNaturalLanguage, preset.naturalLanguage].some(value => !!value?.trim() && !asset.generation!.prompt.includes(value)));
 }
 
 export function DesignRequestButton({ project, variant = 'default' }: { project: Project; variant?: 'default' | 'primary' | 'ghost' }) {

@@ -964,6 +964,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
 
 export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
+  private readonly deletedRunIds = new Set<string>();
   private readonly retryDelaysMs: readonly number[];
   private readonly sleepDetectGapMs: number;
   private readonly selfPort?: number;
@@ -981,6 +982,7 @@ export class LlmAgentManager {
   }
 
   private persist(studio: Studio, state: LlmRunState) {
+    if (this.deletedRunIds.has(state.id)) return;
     this.updateResumable(state);
     try { studio.store.saveLlmRun(state); } catch { /* ignore if store already closed during test teardown */ }
   }
@@ -1024,6 +1026,11 @@ export class LlmAgentManager {
   }
 
   deleteRun(studio: Studio, runId: string) {
+    this.deletedRunIds.add(runId);
+    if (this.deletedRunIds.size > 200) {
+      const oldest = this.deletedRunIds.values().next().value;
+      if (oldest) this.deletedRunIds.delete(oldest);
+    }
     const entry = this.runs.get(runId);
     if (entry) {
       entry.abort.abort();
@@ -1484,8 +1491,10 @@ export class LlmAgentManager {
       if (res.text.trim()) finalReply = res.text.trim();
       if (!res.toolCalls.length) {
         if (isAbnormalFinishReason(res.finishReason)) {
+          const msg = `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
           this.pushStep(state, { kind: 'error', projectId: project.id, projectName: project.name, summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
-          return finalReply || `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
+          if (!finalReply) throw new Error(msg);
+          return finalReply;
         }
         this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
         return finalReply;

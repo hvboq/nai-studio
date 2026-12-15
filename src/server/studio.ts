@@ -232,6 +232,10 @@ export class Studio {
       ? snap.project.stylePresetId
       : null;
     const references = snap.project.references.filter(r => validAssets.has(r.assetId)).map(r => ({ ...r }));
+    const restoredIds = new Set(restoredPresets.map(p => p.id));
+    for (const j of this.store.list<Job>('jobs')) {
+      if (j.projectId === current.id && !restoredIds.has(j.presetId) && ['queued', 'waiting', 'running'].includes(j.status)) this.cancelJob(j.id);
+    }
     return this.store.put<Project>('projects', {
       ...current,
       name: snap.project.name,
@@ -633,7 +637,7 @@ export class Studio {
       const afterGen = this.store.get<Job>('jobs',job.id);
       if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
-      if (!latest || !latestPreset) return;
+      if (!latest || !latestPreset) { this.store.put('jobs',{...afterGen,status:'cancelled',completedAt:now()}); return; }
       const stale=latest.revision!==job.projectRevision || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
       const asset=await this.saveAsset(job.projectId,job.presetId,result.buffer,'generated',`${job.presetLabel}.png`,!stale,{prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,settings:job.settings,accountId:account.id},stale,{projectRevision:job.projectRevision,presetRevision:job.presetRevision,jobId:job.id});
       const afterSave = this.store.get<Job>('jobs',job.id);
@@ -647,8 +651,11 @@ export class Studio {
         this.store.put('jobs',{...currentJob,status,error:e instanceof Error?e.message:'생성에 실패했습니다.',completedAt:status==='waiting'?undefined:now()});
         // Definite quota failures may rotate on the next dispatch; unknown outcomes never auto-retry.
         if (kind==='quota' && job.settings.autoSwitchAccounts) {
-          const activeId=this.store.meta<string>('activeAccountId'); if(activeId)this.store.updateAccount(activeId,{unavailable:true,status:'exhausted',quota:0});
-          const next=this.store.accounts().filter(a=>a.enabled&&a.id!==activeId&&a.status!=='invalid'&&a.status!=='exhausted').sort((a,b)=>a.priority-b.priority)[0];
+          const failedAccountId=currentJob.accountId ?? this.store.meta<string>('activeAccountId');
+          if(failedAccountId && this.store.get('accounts',failedAccountId))this.store.updateAccount(failedAccountId,{unavailable:true,status:'exhausted',quota:0});
+          const activeId=this.store.meta<string>('activeAccountId');
+          const healthy=this.store.accounts().filter(a=>a.enabled&&a.id!==failedAccountId&&a.status!=='invalid'&&a.status!=='exhausted');
+          const next=healthy.find(a=>a.id===activeId) ?? healthy.sort((a,b)=>a.priority-b.priority)[0];
           if(next){this.store.setMeta('activeAccountId',next.id);this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'queued'});}else this.store.paused=true;
         } else if (['waiting','uncertain'].includes(status)) this.store.paused=true;
       }
@@ -680,7 +687,7 @@ export class Studio {
   selectAsset(assetId:string) {const a=this.store.get<Asset>('assets',assetId);if(!a||!a.presetId)throw new StudioError('감정 프리셋에 속한 이미지가 아닙니다.');const p=this.project(a.projectId),preset=this.preset(p,a.presetId);preset.resultAssetId=a.id;preset.suppressed=false;preset.revision++;this.store.put('projects',p);return a;}
   async deleteAsset(assetId:string) {
     const a=this.store.get<Asset>('assets',assetId);if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404);const file=this.assetPath(assetId),p=this.store.get<Project>('projects',a.projectId);
-    if(p){for(const preset of p.presets)if(preset.resultAssetId===assetId){preset.resultAssetId=null;preset.suppressed=true;preset.revision++;for(const j of this.store.list<Job>('jobs'))if(j.presetId===preset.id&&['queued','running','waiting'].includes(j.status))this.cancelJob(j.id);}p.references=p.references.filter(r=>r.assetId!==assetId);this.store.put('projects',p);}
+    if(p){for(const preset of p.presets)if(preset.resultAssetId===assetId){preset.resultAssetId=null;preset.suppressed=true;preset.revision++;for(const j of this.store.list<Job>('jobs'))if(j.presetId===preset.id&&['queued','running','waiting'].includes(j.status))this.cancelJob(j.id);}const nextRefs=p.references.filter(r=>r.assetId!==assetId);if(nextRefs.length!==p.references.length){p.references=nextRefs;p.revision++;}this.store.put('projects',p);}
     this.store.remove('assets',assetId);await unlink(file).catch(()=>{});
   }
   async deleteAssets(assetIds: readonly string[]) {

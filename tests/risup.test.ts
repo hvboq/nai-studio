@@ -55,6 +55,45 @@ test('evaluateCbs handles #if, #if_pure, #when, {{? expr}}, equal, getglobalvar,
   assert.ok(r2.includes('OTHER_MODE'));
 });
 
+test('evaluateCbs handles nested mixed #if/#when blocks with shorthand {{/}} and {{:else}}', () => {
+  // False outer block must not be prematurely closed by inner shorthand {{/}}
+  assert.equal(evaluateCbs('{{#if 0}}A{{#when::1}}B{{/}}C{{/if}}', {}), '');
+  assert.equal(evaluateCbs('{{#when::0}}A{{#if 1}}B{{/}}C{{/when}}', {}), '');
+  // True outer block must not steal inner block :else branch
+  assert.equal(evaluateCbs('{{#if 1}}A{{#when::0}}B{{:else}}C{{/when}}D{{/if}}', {}), 'ACD');
+  assert.equal(evaluateCbs('{{#when::1}}A{{#if 0}}B{{:else}}C{{/if}}D{{/when}}', {}), 'ACD');
+  // Outer :else still works when inner block also has :else
+  assert.equal(evaluateCbs('{{#if 0}}A{{#when::1}}B{{:else}}C{{/when}}D{{:else}}OUTER_ELSE{{/if}}', {}), 'OUTER_ELSE');
+  assert.equal(evaluateCbs('{{#when::0}}A{{#if 1}}B{{:else}}C{{/if}}D{{:else}}OUTER_ELSE{{/when}}', {}), 'OUTER_ELSE');
+});
+
+test('evaluateCbs #when preserves empty operands in ::is:: and ::isnot:: comparisons', () => {
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::is::nsfw}}NSFW{{/when}}', { mode: '' }), '');
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::is::nsfw}}NSFW{{/when}}', { mode: 'nsfw' }), 'NSFW');
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::is::}}EMPTY{{/when}}', { mode: 'sfw' }), '');
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::is::}}EMPTY{{/when}}', { mode: '' }), 'EMPTY');
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::isnot::}}NONEMPTY{{/when}}', { mode: '' }), '');
+  assert.equal(evaluateCbs('{{#when::{{getvar::mode}}::isnot::}}NONEMPTY{{/when}}', { mode: 'sfw' }), 'NONEMPTY');
+  assert.equal(evaluateCbs('{{#when::toggle::a::or::{{getvar::mode}}::is::nsfw}}HIT{{/when}}', { toggle_a: '0', mode: '' }), '');
+  assert.equal(evaluateCbs('{{#when::toggle::a::or::{{getvar::mode}}::is::nsfw}}HIT{{/when}}', { toggle_a: '0', mode: 'nsfw' }), 'HIT');
+});
+
+test('renderRisuPresetPrompt shares setvar/settempvar across blocks without mutating preset variables', () => {
+  const preset = parseRisuPresetFile('state-share.json', Buffer.from(JSON.stringify({
+    name: 'State Share',
+    promptTemplate: [
+      { type: 'plain', role: 'system', name: 'Init', text: '{{settempvar::tone::dramatic}}{{setvar::phase::2}}' },
+      { type: 'plain', role: 'system', name: 'Body', text: '{{#when::vis::phase::2}}Tone: {{gettempvar::tone}}{{/when}}' },
+      { type: 'chat', name: 'Chat' },
+      { type: 'plain', role: 'user', name: 'Post', text: 'Phase={{getvar::phase}},Tone={{gettempvar::tone}}' },
+    ],
+  }), 'utf8'));
+  const rendered = renderRisuPresetPrompt(preset);
+  assert.ok(rendered.rendered.includes('Tone: dramatic'));
+  assert.ok(rendered.rendered.includes('Phase=2,Tone=dramatic'));
+  assert.equal(preset.variables.phase, undefined);
+});
+
 test('RisuAI preset HTTP import, variable toggle update, preview, and injection into built-in agent system prompt', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-risup-'));
   const store = new Store(dir, randomBytes(32));

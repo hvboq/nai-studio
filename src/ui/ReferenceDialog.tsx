@@ -161,8 +161,9 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   }, [sourceProject, assetMap]);
 
   const activeCount = drafts.filter(r => r.enabled).length;
-  const isV5 = state.settings.model.startsWith('v5');
-  const modelLabel = state.settings.model.replace('v', 'V').replace('-', ' ');
+  const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
+  const isV5 = effectiveModel.startsWith('v5');
+  const modelLabel = effectiveModel.replace('v', 'V').replace('-', ' ');
 
   async function saveDrafts(nextDrafts = drafts) {
     await api(`/api/projects/${project.id}`, 'PATCH', { references: nextDrafts });
@@ -299,7 +300,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
             <ReferenceItemControls
               key={`${item.assetId}-${index}`}
               draft={item}
-              model={state.settings.model}
+              model={effectiveModel}
               asset={assetMap.get(item.assetId)}
               onChange={next => updateItem(index, next)}
               onRemove={() => removeItem(index)}

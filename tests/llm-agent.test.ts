@@ -896,3 +896,114 @@ test('LLM profile routes, outbound requests, and redirect:error enforce SSRF pro
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('deleting a running LLM agent run does not resurrect it in SQLite after abort settles', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-del-race-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio, { llmAgent: new LlmAgentManager({ retryDelaysMs: [5] }) });
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  let fetchStarted!: () => void;
+  const startedPromise = new Promise<void>(resolve => { fetchStarted = resolve; });
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const profile = store.addLlmProfile({
+      name: 'HangingMock',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock-hang.example/v1',
+      model: 'gpt-mock',
+      apiKey: 'sk-hang-1234',
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      fetchStarted();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          setTimeout(() => reject(new DOMException('Aborted', 'AbortError')), 20);
+        }, { once: true });
+      });
+    }) as typeof fetch;
+
+    const startRes = await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '긴 작업' }),
+    });
+    assert.equal(startRes.status, 201);
+    const run = await startRes.json() as LlmRunState;
+    await startedPromise;
+
+    const delRes = await origFetch(`${baseUrl}/api/llm/runs/${run.id}`, {
+      method: 'DELETE',
+      headers: { 'x-studio-csrf': csrfToken },
+    });
+    assert.equal(delRes.status, 200);
+
+    // Wait for aborted fetch + async finally block to settle
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    assert.equal(store.getLlmRun(run.id), undefined, 'deleted running run must never be re-persisted to SQLite');
+    const getRes = await origFetch(`${baseUrl}/api/llm/runs/${run.id}`);
+    assert.equal(getRes.status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('single/folder agent run fails and stays resumable on abnormal finishReason with empty reply', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-abnormal-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio, { llmAgent: new LlmAgentManager({ retryDelaysMs: [5] }) });
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const char = studio.createProject({ name: '필터테스트', sheet: '차분한 기사' });
+    const profile = store.addLlmProfile({
+      name: 'FilterMock',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock-filter.example/v1',
+      model: 'gpt-mock',
+      apiKey: 'sk-filter-1234',
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'content_filter', message: { role: 'assistant', content: '' } }],
+        usage: { prompt_tokens: 40, completion_tokens: 0, total_tokens: 40 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const startRes = await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'single', projectId: char.id, instruction: '설계해 줘' }),
+    });
+    assert.equal(startRes.status, 201);
+    const started = await startRes.json() as LlmRunState;
+    const done = await waitForRunDone(baseUrl, started.id);
+
+    assert.equal(done.status, 'failed');
+    assert.equal(done.completedProjects, 0);
+    assert.equal(done.failedProjects, 1);
+    assert.equal(done.resumable, true);
+    assert.match(done.error ?? '', /content_filter/);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

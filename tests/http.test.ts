@@ -365,3 +365,19 @@ test('import routes preserve source files, report unsupported inputs and validat
   assert.ok(invalidResult.warnings.length > 0);
   assert.equal(f.store.list('projects').length, 1, 'invalid sibling metadata does not leave a partially imported project');
 });
+
+test('POST /api/projects/:id/assets and /api/import error warnings preserve UTF-8 Korean filenames', async t => {
+  const f = await fixture(t);
+  const project = await f.json<Project>('/api/projects', 'POST', { name: '한글파일테스트' }, 201);
+  const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#abcdef' } }).png().toBuffer();
+
+  const upload = await f.upload(`/api/projects/${project.id}/assets`, [{ filename: '기쁨_표정.png', bytes: png }], { kind: 'imported', presetId: project.presets[0]!.id });
+  assert.equal(upload.status, 201);
+  const asset = await upload.json() as Asset;
+  assert.equal(asset.filename, '기쁨_표정.png');
+
+  const brokenJson = await f.upload('/api/import', [{ filename: '깨진_캐릭터.json', bytes: Buffer.from('{not valid json') }]);
+  assert.equal(brokenJson.status, 200);
+  const importRes = await brokenJson.json() as { warnings: string[] };
+  assert.ok(importRes.warnings.some(w => w.includes('깨진_캐릭터.json')), `expected Korean filename in warning, got: ${JSON.stringify(importRes.warnings)}`);
+});

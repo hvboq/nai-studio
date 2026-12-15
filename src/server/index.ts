@@ -240,7 +240,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     const folderId=folderIdSchema.parse(rawFolderId===undefined||rawFolderId===''||rawFolderId==='null'?null:rawFolderId);
     if(folderId)studio.folder(folderId);
     const all={projects:[] as Project[],styles:[] as StylePreset[],warnings:[] as string[]};
-    for(const file of (req.files as Express.Multer.File[]??[])){try{const result=await studio.importFile(Buffer.from(file.originalname,'latin1').toString('utf8'),file.buffer,folderId);all.projects.push(...result.projects);all.styles.push(...result.styles);all.warnings.push(...result.warnings);}catch(e){all.warnings.push(`${file.originalname}: ${e instanceof Error?e.message:'불러오기 실패'}`);}}
+    for(const file of (req.files as Express.Multer.File[]??[])){const origName=Buffer.from(file.originalname,'latin1').toString('utf8');try{const result=await studio.importFile(origName,file.buffer,folderId);all.projects.push(...result.projects);all.styles.push(...result.styles);all.warnings.push(...result.warnings);}catch(e){all.warnings.push(`${origName}: ${e instanceof Error?e.message:'불러오기 실패'}`);}}
     res.json(all);
   });
   app.use('/api/projects/:id/assets',(req,res,next)=>{if(req.method==='POST'&&Number(req.headers['content-length']??0)>34*1024*1024)return res.status(413).json({error:'파일 크기가 허용 제한(32MB)을 넘었습니다.'});next();});
