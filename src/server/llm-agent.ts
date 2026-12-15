@@ -17,12 +17,190 @@ const topPSchema = z.number().min(0).max(1).nullable();
 const maxTokensSchema = z.number().int().min(256).max(65536).nullable();
 const penaltySchema = z.number().min(-2).max(2).nullable();
 
+export const BLOCKED_LLM_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'fd00:ec2::254',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.com',
+]);
+
+const BLOCKED_LLM_METADATA_DOMAINS = [
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.com',
+] as const;
+
+function getSelfStudioPort(): number {
+  const parsed = Number(process.env.NAI_STUDIO_PORT ?? 3210);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 3210;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function parseIpv6Hextets(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  let normalized = host;
+  const lastColon = normalized.lastIndexOf(':');
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const parseGroup = (group: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    return Number.parseInt(group, 16);
+  };
+  const out: number[] = [];
+  for (const group of left) {
+    const n = parseGroup(group);
+    if (n === null) return null;
+    out.push(n);
+  }
+  if (halves.length === 2) {
+    for (let i = 0; i < missing; i++) out.push(0);
+  }
+  for (const group of right) {
+    const n = parseGroup(group);
+    if (n === null) return null;
+    out.push(n);
+  }
+  return out.length === 8 ? out : null;
+}
+
+function extractMappedIpv4(hextets: readonly number[]): [number, number, number, number] | null {
+  if (
+    hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 &&
+    hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff
+  ) {
+    const hi = hextets[6]!;
+    const lo = hextets[7]!;
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+export function validateLlmBaseUrlError(rawUrl: string, selfPort = getSelfStudioPort()): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  if (u.username || u.password) {
+    return 'API 주소에 사용자 이름이나 비밀번호를 포함할 수 없습니다.';
+  }
+
+  const rawHost = u.hostname.toLowerCase();
+  let bare = rawHost.replace(/^\[(.*)\]$/, '$1').replace(/\.+$/, '');
+  if (!bare) {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  // Re-canonicalize hosts that had trailing dots stripped (e.g. 0177.0.0.1.. or 0xa9fea9fe..)
+  if (rawHost.endsWith('.') && !bare.includes(':')) {
+    try {
+      bare = new URL(`http://${bare}`).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.+$/, '');
+    } catch {
+      return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+    }
+  }
+
+  if (
+    BLOCKED_LLM_METADATA_HOSTS.has(bare) ||
+    BLOCKED_LLM_METADATA_DOMAINS.some(domain => bare.endsWith(`.${domain}`))
+  ) {
+    return '클라우드 메타데이터 주소는 API 주소로 사용할 수 없습니다.';
+  }
+
+  const effectivePort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+
+  const checkIpv4 = (octets: readonly [number, number, number, number]): string | null => {
+    const [a, b] = octets;
+    if (a === 0) {
+      return '지정되지 않은 네트워크 주소(0.0.0.0)는 API 주소로 사용할 수 없습니다.';
+    }
+    if (a === 169 && b === 254) {
+      return '링크-로컬 및 클라우드 메타데이터 대역(169.254.0.0/16)은 API 주소로 사용할 수 없습니다.';
+    }
+    if (a === 127 && effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+    return null;
+  };
+
+  const ipv4 = parseIpv4Octets(bare);
+  if (ipv4) {
+    return checkIpv4(ipv4);
+  }
+
+  const ipv6 = parseIpv6Hextets(bare);
+  if (ipv6) {
+    if (ipv6.every(h => h === 0)) {
+      return '지정되지 않은 네트워크 주소(::)는 API 주소로 사용할 수 없습니다.';
+    }
+    if (ipv6[0] === 0xfd00 && ipv6[1] === 0x0ec2) {
+      return '클라우드 메타데이터 주소는 API 주소로 사용할 수 없습니다.';
+    }
+    if ((ipv6[0]! & 0xffc0) === 0xfe80) {
+      return 'IPv6 링크-로컬 대역(fe80::/10)은 API 주소로 사용할 수 없습니다.';
+    }
+    const mappedIpv4 = extractMappedIpv4(ipv6);
+    if (mappedIpv4) {
+      return checkIpv4(mappedIpv4);
+    }
+    const isIpv6Loopback = ipv6.slice(0, 7).every(h => h === 0) && ipv6[7] === 1;
+    if (isIpv6Loopback && effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+    return null;
+  }
+
+  if (bare === 'localhost' || bare.endsWith('.localhost')) {
+    if (effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+  }
+
+  return null;
+}
+
+function assertSafeLlmBaseUrl(rawUrl: string, selfPort?: number): void {
+  const err = validateLlmBaseUrlError(rawUrl, selfPort);
+  if (err) throw new StudioError(err, 400);
+}
+
+const llmBaseUrlSchema = z.string().trim().min(1).max(500).superRefine((v, ctx) => {
+  const err = validateLlmBaseUrlError(v);
+  if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, message: err });
+});
+
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   provider: z.enum(['openai-compatible', 'gemini', 'anthropic']),
-  baseUrl: z.string().trim().min(1).max(500).refine(v => {
-    try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
-  }, '올바른 http:// 또는 https:// API 주소를 입력해 주세요.'),
+  baseUrl: llmBaseUrlSchema,
   model: z.string().trim().min(1).max(200),
   apiKey: z.string().max(4096).default(''),
   maxTurns: z.number().int().min(1).max(20).optional(),
@@ -40,9 +218,7 @@ export const llmProfileCreateSchema = z.object({
 export const llmProfilePatchSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   provider: z.enum(['openai-compatible', 'gemini', 'anthropic']).optional(),
-  baseUrl: z.string().trim().min(1).max(500).refine(v => {
-    try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
-  }, '올바른 http:// 또는 https:// API 주소를 입력해 주세요.').optional(),
+  baseUrl: llmBaseUrlSchema.optional(),
   model: z.string().trim().min(1).max(200).optional(),
   apiKey: z.string().max(4096).optional(),
   maxTurns: z.number().int().min(1).max(20).optional(),
@@ -172,17 +348,31 @@ const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 520, 5
 
 function isRetryableProviderError(error: unknown, userSignal: AbortSignal): boolean {
   if (userSignal.aborted) return false;
+  if (error instanceof StudioError) return false;
   if (error instanceof ProviderHttpError) return RETRYABLE_HTTP_STATUS.has(error.status);
   if (error instanceof Error) {
     // Non-user AbortError / TimeoutError / network drop / DNS failure after sleep-wake
     const name = error.name || '';
     const msg = `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`.toLowerCase();
+    if (/unexpected redirect/i.test(msg)) return false;
     if (name === 'TimeoutError' || name === 'AbortError' || name === 'TypeError') return true;
     if (/fetch failed|econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|socket|network|timeout|aborted|terminated|premature close|other side closed/i.test(msg)) {
       return true;
     }
   }
   return false;
+}
+
+async function fetchProvider(endpoint: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(endpoint, { ...init, redirect: 'error' });
+  } catch (error) {
+    const msg = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}` : '';
+    if (/unexpected redirect/i.test(msg)) {
+      throw new StudioError('보안을 위해 LLM API 리다이렉트는 허용되지 않습니다.', 400);
+    }
+    throw error;
+  }
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -204,10 +394,12 @@ async function callProviderTurn(
   tools: ToolDef[],
   signal: AbortSignal,
   tuning: TurnTuningOptions = {},
+  selfPort?: number,
 ): Promise<ProviderTurnResult> {
+  assertSafeLlmBaseUrl(baseUrl, selfPort);
   const timeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 120_000;
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  const root = baseUrl.replace(/\/+$/, '');
+  const root = baseUrl.trim().replace(/\/+$/, '');
   const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
   const topP = tuning.topP !== undefined && tuning.topP !== null ? tuning.topP : undefined;
   const maxTokens = tuning.maxTokens !== undefined && tuning.maxTokens !== null ? tuning.maxTokens : undefined;
@@ -233,7 +425,8 @@ async function callProviderTurn(
         tool_choice: 'auto',
       } : {}),
     };
-    const res = await fetch(endpoint, {
+    assertSafeLlmBaseUrl(endpoint, selfPort);
+    const res = await fetchProvider(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -302,7 +495,8 @@ async function callProviderTurn(
         tools: [{ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: cleanGeminiSchema(t.parameters) })) }],
       } : {}),
     };
-    const res = await fetch(endpoint, {
+    assertSafeLlmBaseUrl(endpoint, selfPort);
+    const res = await fetchProvider(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -357,7 +551,8 @@ async function callProviderTurn(
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
     } : {}),
   };
-  const res = await fetch(endpoint, {
+  assertSafeLlmBaseUrl(endpoint, selfPort);
+  const res = await fetchProvider(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -771,10 +966,12 @@ export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
   private readonly retryDelaysMs: readonly number[];
   private readonly sleepDetectGapMs: number;
+  private readonly selfPort?: number;
 
-  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number } = {}) {
+  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number; selfPort?: number } = {}) {
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.sleepDetectGapMs = options.sleepDetectGapMs ?? 15_000;
+    this.selfPort = options.selfPort;
   }
 
   private updateResumable(state: LlmRunState) {
@@ -848,6 +1045,7 @@ export class LlmAgentManager {
   async testProfile(studio: Studio, profileId: string) {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
+    assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
     const apiKey = studio.store.llmApiKey(profileId);
     const initMessages = profile.provider === 'gemini'
       ? [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }]
@@ -857,6 +1055,7 @@ export class LlmAgentManager {
       'You are a connectivity test. Reply briefly with OK.',
       initMessages, [], AbortSignal.timeout(25_000),
       extractTuning(profile),
+      this.selfPort,
     );
     return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
   }
@@ -868,6 +1067,7 @@ export class LlmAgentManager {
       ? profiles.find(p => p.id === input.profileId)
       : (profiles.find(p => p.isDefault) ?? profiles[0]);
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
     const profile: LlmProfile = {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
@@ -972,6 +1172,7 @@ export class LlmAgentManager {
       ?? profiles.find(p => p.isDefault)
       ?? profiles[0];
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
     const profile: LlmProfile = {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
@@ -1135,6 +1336,7 @@ export class LlmAgentManager {
     const profiles = studio.store.listLlmProfiles();
     const profile = profiles.find(p => p.id === existing.profileId) ?? profiles.find(p => p.isDefault) ?? profiles[0];
     if (!profile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const abort = new AbortController();
@@ -1203,6 +1405,7 @@ export class LlmAgentManager {
         return await callProviderTurn(
           profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
           extractTuning(profile),
+          this.selfPort,
         );
       } catch (error) {
         if (signal.aborted) throw error;
