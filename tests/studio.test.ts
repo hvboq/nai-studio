@@ -413,3 +413,38 @@ test('deleting an active reference asset invalidates queued jobs cleanly instead
   assert.equal(job.status, 'failed');
   assert.equal(store.paused, false);
 });
+
+test('addReferencesFromAssets cleans up created assets on partial failure and enforces the 16-reference cap under concurrency', async t => {
+  const { store, studio } = await harness(t);
+  const p = project(studio);
+  const src1 = await studio.saveAsset(p.id, p.presets[0]!.id, png, 'generated', 'src1.png', true);
+  const src2 = await studio.saveAsset(p.id, p.presets[1]!.id, png, 'generated', 'src2.png', true);
+
+  // Case 1: Delete src2's file on disk so copying [src1, src2] fails on the second item -> src1's newly copied reference asset must not leak!
+  await rm(studio.assetPath(src2.id));
+  const assetsBeforeFail = store.list<Asset>('assets').length;
+  const filesBeforeFail = (await readdir(store.assetsDir)).length;
+  await assert.rejects(() => studio.addReferencesFromAssets(p.id, { assetIds: [src1.id, src2.id] }));
+  assert.equal(store.list<Asset>('assets').length, assetsBeforeFail, 'partial failure must not leak copied reference asset rows');
+  assert.equal((await readdir(store.assetsDir)).length, filesBeforeFail, 'partial failure must not leak copied reference files on disk');
+
+  // Case 2: Concurrent addReferencesFromAssets calls must never exceed the 16-reference cap
+  const extras: Asset[] = [];
+  for (let i = 0; i < 10; i++) {
+    extras.push(await studio.saveAsset(p.id, null, png, 'imported', `seed-${i}.png`, false));
+  }
+  await studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(0, 10).map(a => a.id) });
+  assert.equal(studio.project(p.id).references.length, 10);
+
+  const countBeforeRace = store.list<Asset>('assets').length;
+  const filesBeforeRace = (await readdir(store.assetsDir)).length;
+  const results = await Promise.allSettled([
+    studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(0, 4).map(a => a.id) }),
+    studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(4, 8).map(a => a.id) }),
+  ]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1, 'only one concurrent 4-ref add may succeed from 10 refs');
+  assert.equal(results.filter(r => r.status === 'rejected').length, 1, 'second concurrent add exceeding 16 refs must reject');
+  assert.equal(studio.project(p.id).references.length, 14, 'project.references must never exceed 16');
+  assert.equal(store.list<Asset>('assets').length, countBeforeRace + 4, 'rejected concurrent call must not leak reference asset rows');
+  assert.equal((await readdir(store.assetsDir)).length, filesBeforeRace + 4, 'rejected concurrent call must not leak reference files on disk');
+});

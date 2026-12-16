@@ -115,3 +115,20 @@ test('duplicate and conflicting instructions produce review issues without prete
   assert.ok(issues.every(issue => issue.severity === 'review'));
   assert.doesNotThrow(() => validatePromptPlan(plan, settings));
 });
+
+test('inspectPromptPlan does not report false shared-design contradictions for detached presets', () => {
+  const { plan, settings } = fixture('v5-full');
+  plan.design.identity.outfit.tags = 'school uniform, black jacket';
+  plan.design.identity.eyes.tags = 'brown eyes, tareme';
+  plan.negativeTags = 'swimsuit';
+  plan.presets = [{
+    key: 'beach_alt',
+    prompt: '1girl, swimsuit, tsurime, beach',
+    negativePrompt: 'school uniform',
+    naturalLanguage: 'She wears a bright swimsuit at the beach.',
+    detachCharacterDesign: true,
+  } as PromptPlan['presets'][number]];
+
+  const issues = inspectPromptPlan(plan, settings);
+  assert.deepEqual(issues, [], `detached preset should not inherit shared character tags/negatives into contradiction review: ${JSON.stringify(issues)}`);
+});

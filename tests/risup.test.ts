@@ -299,3 +299,34 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('parseRisuPresetFile rejects truncated MessagePack payloads and blocks __proto__ prototype injection', () => {
+  // 1. Truncated MessagePack string: fixmap(1) { "mainPrompt": str8(len=50, actual="hi") }
+  const truncatedMsgpack = Buffer.concat([
+    Buffer.from([0x81, 0xaa]),
+    Buffer.from('mainPrompt', 'utf8'),
+    Buffer.from([0xd9, 50]),
+    Buffer.from('hi', 'utf8'),
+  ]);
+  assert.throws(
+    () => parseRisuPresetFile('truncated.risup', truncatedMsgpack),
+    /올바른 RisuAI 프리셋/,
+    'truncated MessagePack string must be rejected instead of silently decoded',
+  );
+
+  // 2. MessagePack map with __proto__ key: { "__proto__": { "name": "PROTO_INJECTED" }, "mainPrompt": "hello" }
+  const protoInjectedMsgpack = Buffer.concat([
+    Buffer.from([0x82, 0xa9]),
+    Buffer.from('__proto__', 'utf8'),
+    Buffer.from([0x81, 0xa4]),
+    Buffer.from('name', 'utf8'),
+    Buffer.from([0xae]),
+    Buffer.from('PROTO_INJECTED', 'utf8'),
+    Buffer.from([0xaa]),
+    Buffer.from('mainPrompt', 'utf8'),
+    Buffer.from([0xa5]),
+    Buffer.from('hello', 'utf8'),
+  ]);
+  const parsed = parseRisuPresetFile('clean.risup', protoInjectedMsgpack);
+  assert.equal(parsed.name, 'clean', '__proto__ map entry must not pollute decoded preset object prototype');
+});

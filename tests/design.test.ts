@@ -10,7 +10,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from '../src/server/design.js';
 import { DEFAULT_SETTINGS, type Asset, type Job, type StudioState } from '../src/shared/types.js';
-import { isOutdatedAsset } from '../src/ui/DesignPanel.js';
+import { CharacterDesignPanel, isOutdatedAsset, resolveDesignSyncStatus, useDesignState } from '../src/ui/DesignPanel.js';
 import { ReferenceDialog } from '../src/ui/ReferenceDialog.js';
 import { Inspector } from '../src/ui/Inspector.js';
 import { mechanicalPlan } from './helpers.js';
@@ -407,4 +407,48 @@ test('ReferenceDialog and Inspector resolve per-character stylePresetId settings
   assert.ok(inspectorHtml.includes('추천 기본 (1024×1024)'), 'Inspector PresetForm should display effective character style dimensions');
   assert.ok(inspectorHtml.includes('고해상도 허용됨'), 'Inspector PresetForm should reflect effective allowAnlas');
   assert.ok(inspectorHtml.includes('AI 지정’으로 설정되어 있어요'), 'Inspector PresetForm should reflect effective AI background mode');
+});
+
+test('DesignPanel useDesignState treats valid V5 designs without naturalLanguage as ready, matching server designStatus', async t => {
+  const { studio, store } = await harness(t);
+  studio.saveSettings({ model: 'v5-full' });
+  const created = studio.createProject({ name: 'V5 태그전용', sheet: '은발 단발의 차분한 성인 여성.' });
+  const plan = mechanicalPlan(created, store.settings);
+  delete plan.design.naturalLanguage;
+  for (const preset of plan.presets) delete preset.naturalLanguage;
+  const saved = studio.saveAgentPlan(plan);
+
+  assert.equal(designStatus(saved, 'v5-full'), 'ready', 'server designStatus accepts V5 design without optional naturalLanguage');
+
+  // Execute useDesignState's initial state + effect to verify UI matches server designStatus
+  const internals = (React as unknown as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown } }).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = internals.H;
+  let currentStatus: unknown;
+  let effectCallback: (() => void | (() => void)) | undefined;
+  internals.H = {
+    useState: (init: unknown) => {
+      currentStatus = typeof init === 'function' ? (init as () => unknown)() : init;
+      return [currentStatus, (next: unknown) => { currentStatus = typeof next === 'function' ? (next as (prev: unknown) => unknown)(currentStatus) : next; }];
+    },
+    useEffect: (fn: () => void | (() => void)) => { effectCallback = fn; },
+  };
+  let cleanup: void | (() => void) = undefined;
+  try {
+    useDesignState(saved, 'v5-full');
+    cleanup = effectCallback?.();
+    await new Promise(resolve => setTimeout(resolve, 25));
+  } finally {
+    cleanup?.();
+    internals.H = prevDispatcher;
+  }
+
+  assert.equal(currentStatus, 'ready', 'UI useDesignState must report ready for valid V5 tag-only design');
+  assert.equal(resolveDesignSyncStatus(saved, 'v5-full'), 'checking');
+  assert.equal(resolveDesignSyncStatus(saved, 'v4.5-full'), 'outdated');
+
+  // CharacterDesignPanel should not mark valid V5 tag-only design outdated, while model mismatch is marked outdated
+  const validHtml = renderToStaticMarkup(React.createElement(CharacterDesignPanel, { project: saved, model: 'v5-full' }));
+  assert.equal(validHtml.includes('모델별 프롬프트 갱신 필요'), false);
+  const mismatchHtml = renderToStaticMarkup(React.createElement(CharacterDesignPanel, { project: saved, model: 'v4.5-full' }));
+  assert.ok(mismatchHtml.includes('모델별 프롬프트 갱신 필요'));
 });

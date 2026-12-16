@@ -53,7 +53,7 @@ function decodeRPack(input: Buffer): Buffer {
 function decodeMsgpack(buf: Buffer): unknown {
   let offset = 0;
   function ensure(n: number) {
-    if (offset + n > buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
+    if (n < 0 || offset + n > buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
   }
   function read(depth = 0): unknown {
     if (depth > MAX_MSGPACK_DEPTH) throw new Error('MessagePack 중첩 깊이가 너무 깊습니다.');

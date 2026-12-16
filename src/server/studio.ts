@@ -1,10 +1,11 @@
 import { randomInt } from 'node:crypto';
+import { unlinkSync } from 'node:fs';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
+import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StyleGenerationSettings, type StylePreset, type GuideModule } from '../shared/types.js';
 import { settingsSchema, settingsPatchSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
@@ -15,6 +16,21 @@ import { validatePromptPlan } from './prompt-policy.js';
 import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, resolveInsideDir } from './path-safety.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
+const STYLE_GENERATION_KEYS = [
+  'model', 'framing', 'background', 'backgroundPrompt',
+  'width', 'height', 'steps', 'guidance', 'cfgRescale',
+  'sampler', 'seed', 'addQualityTags', 'allowAnlas',
+] as const;
+export function pickStyleGeneration(source?: Partial<Settings>): Partial<StyleGenerationSettings> {
+  if (!source) return {};
+  const out: Partial<StyleGenerationSettings> = {};
+  for (const key of STYLE_GENERATION_KEYS) {
+    if (source[key] !== undefined) {
+      (out as Record<string, unknown>)[key] = source[key];
+    }
+  }
+  return out;
+}
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
 export function composePrompt(settings: Settings, project: Project, preset: Preset) {
   const framing = preset.framing?.trim() ?? '';
@@ -66,11 +82,12 @@ export class Studio {
     return this.store.put('folders', { ...folder, name, updatedAt: now() });
   }
   deleteFolder(folderId: string, deleteProjects = false) {
-    return this.store.transaction(() => {
+    const filesToRemove: string[] = [];
+    const result = this.store.transaction(() => {
       this.folder(folderId); let moved = 0, deletedProjects = 0;
       for (const project of this.store.list<Project>('projects')) if (project.folderId === folderId) {
         if (deleteProjects) {
-          this.deleteProject(project.id);
+          filesToRemove.push(...this.deleteProjectRows(project.id));
           deletedProjects++;
         } else {
           this.store.put('projects', { ...project, folderId: null, updatedAt: now() }); moved++;
@@ -78,6 +95,8 @@ export class Studio {
       }
       this.store.remove('folders', folderId); return { ok: true as const, moved, deletedProjects };
     });
+    for (const file of filesToRemove) { try { unlinkSync(file); } catch { /* ignore missing file */ } }
+    return result;
   }
   moveProjects(input: unknown) {
     const { projectIds, folderId } = moveProjectsSchema.parse(input);
@@ -99,12 +118,29 @@ export class Studio {
     if (!style) return base;
     return {
       ...base,
-      ...(style.generation ?? {}),
+      ...pickStyleGeneration(style.generation),
       stylePrompt: style.stylePrompt,
       qualityPrompt: style.qualityPrompt,
       suffixPrompt: style.suffixPrompt,
       negativePrompt: style.negativePrompt,
     };
+  }
+  deleteStyle(styleId: string) {
+    return this.store.transaction(() => {
+      const ts = now();
+      for (const folder of this.store.list<ProjectFolder>('folders')) {
+        if (folder.stylePresetId === styleId) {
+          this.store.put<ProjectFolder>('folders', { ...folder, stylePresetId: null, updatedAt: ts });
+        }
+      }
+      for (const project of this.store.list<Project>('projects')) {
+        if (project.stylePresetId === styleId) {
+          this.store.put<Project>('projects', { ...project, stylePresetId: null, revision: project.revision + 1, updatedAt: ts });
+        }
+      }
+      this.store.remove('styles', styleId);
+      return { ok: true as const };
+    });
   }
   isModuleEnabled(moduleId: string) {
     return Boolean(this.store.get<GuideModule>('modules', moduleId)?.enabled);
@@ -214,16 +250,32 @@ export class Studio {
     };
   }
   private restoreProjectFromSnapshot(current: Project, snap: ProjectSnapshot, restoreImageSelections: boolean): Project {
-    const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
+    const projectAssets = new Map(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => [a.id, a]));
+    const validResultFor = (assetId: string | null | undefined, presetId: string): string | null => {
+      if (!assetId) return null;
+      const asset = projectAssets.get(assetId);
+      return asset && asset.presetId === presetId ? asset.id : null;
+    };
+    const currentById = new Map(current.presets.map(p => [p.id, p]));
     const currentByKey = new Map(current.presets.map(p => [p.key, p]));
+    const claimedIds = new Set<string>();
     const restoredPresets: Preset[] = snap.project.presets.map(sp => {
-      const cur = currentByKey.get(sp.key);
+      const byId = currentById.get(sp.id);
+      const byKey = currentByKey.get(sp.key);
+      const cur = byId && !claimedIds.has(byId.id)
+        ? byId
+        : (byKey && !claimedIds.has(byKey.id) ? byKey : undefined);
+      let targetId = cur?.id ?? sp.id;
+      if (claimedIds.has(targetId)) targetId = id();
+      claimedIds.add(targetId);
+      const snapResult = validResultFor(sp.resultAssetId, targetId);
+      const curResult = validResultFor(cur?.resultAssetId, targetId);
       const keepResult = restoreImageSelections
-        ? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : cur?.resultAssetId ?? null)
-        : (cur?.resultAssetId ?? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : null));
+        ? (snapResult ?? curResult)
+        : (curResult ?? snapResult);
       return {
         ...structuredClone(sp),
-        id: cur?.id ?? sp.id,
+        id: targetId,
         resultAssetId: keepResult,
         revision: Math.max(cur?.revision ?? 0, sp.revision) + 1,
       };
@@ -231,7 +283,7 @@ export class Studio {
     const stylePresetId = snap.project.stylePresetId && this.store.get<StylePreset>('styles', snap.project.stylePresetId)
       ? snap.project.stylePresetId
       : null;
-    const references = snap.project.references.filter(r => validAssets.has(r.assetId)).map(r => ({ ...r }));
+    const references = snap.project.references.filter(r => projectAssets.has(r.assetId)).map(r => ({ ...r }));
     const restoredIds = new Set(restoredPresets.map(p => p.id));
     for (const j of this.store.list<Job>('jobs')) {
       if (j.projectId === current.id && !restoredIds.has(j.presetId) && ['queued', 'waiting', 'running'].includes(j.status)) this.cancelJob(j.id);
@@ -263,15 +315,25 @@ export class Studio {
       if (data.presetKey) {
         const snapPreset = snap.project.presets.find(p => p.key === data.presetKey);
         if (!snapPreset) throw new StudioError('해당 스냅샷에 선택한 프리셋이 존재하지 않습니다.', 404);
-        const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
+        const projectAssets = new Map(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => [a.id, a]));
+        const validResultFor = (assetId: string | null | undefined, presetId: string): string | null => {
+          if (!assetId) return null;
+          const asset = projectAssets.get(assetId);
+          return asset && asset.presetId === presetId ? asset.id : null;
+        };
         const existingIdx = current.presets.findIndex(p => p.key === data.presetKey);
         const cur = existingIdx >= 0 ? current.presets[existingIdx]! : undefined;
+        const targetId = cur
+          ? cur.id
+          : (current.presets.some(p => p.id === snapPreset.id) ? id() : snapPreset.id);
+        const snapResult = validResultFor(snapPreset.resultAssetId, targetId);
+        const curResult = validResultFor(cur?.resultAssetId, targetId);
         const keepResult = restoreImageSelections
-          ? (snapPreset.resultAssetId && validAssets.has(snapPreset.resultAssetId) ? snapPreset.resultAssetId : cur?.resultAssetId ?? null)
-          : (cur?.resultAssetId ?? (snapPreset.resultAssetId && validAssets.has(snapPreset.resultAssetId) ? snapPreset.resultAssetId : null));
+          ? (snapResult ?? curResult)
+          : (curResult ?? snapResult);
         const restoredPreset: Preset = {
           ...structuredClone(snapPreset),
-          id: cur?.id ?? snapPreset.id,
+          id: targetId,
           resultAssetId: keepResult,
           revision: Math.max(cur?.revision ?? 0, snapPreset.revision) + 1,
         };
@@ -344,30 +406,55 @@ export class Studio {
       return a;
     });
     const createdAssets: Asset[] = [];
-    for (const src of sources) {
-      const bytes = await readFile(this.assetPath(src.id));
-      createdAssets.push(await this.saveAsset(projectId, null, bytes, 'reference', src.filename || 'reference.png', false));
-    }
-    const mode = data.mode ?? 'character';
-    let enabledAdded = 0;
-    const updated = this.store.transaction(() => {
-      const current = this.project(projectId);
-      let activeCount = current.references.filter(r => r.enabled).length;
-      const nextRefs = [...current.references];
-      for (const refAsset of createdAssets) {
-        const enabled = activeCount < 8;
-        if (enabled) { activeCount++; enabledAdded++; }
-        nextRefs.push({ assetId: refAsset.id, enabled, strength: 1, fidelity: 1, mode });
+    try {
+      for (const src of sources) {
+        const bytes = await readFile(this.assetPath(src.id));
+        createdAssets.push(await this.saveAsset(projectId, null, bytes, 'reference', src.filename || 'reference.png', false));
       }
-      return this.store.put('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
-    });
-    return { project: updated, added: createdAssets.length, enabledAdded };
+      const mode = data.mode ?? 'character';
+      let enabledAdded = 0;
+      const updated = this.store.transaction(() => {
+        const current = this.project(projectId);
+        if (current.references.length + createdAssets.length > 16) {
+          throw new StudioError('참고 이미지는 캐릭터당 최대 16개까지 보관할 수 있습니다.');
+        }
+        let activeCount = current.references.filter(r => r.enabled).length;
+        const nextRefs = [...current.references];
+        for (const refAsset of createdAssets) {
+          const enabled = activeCount < 8;
+          if (enabled) { activeCount++; enabledAdded++; }
+          nextRefs.push({ assetId: refAsset.id, enabled, strength: 1, fidelity: 1, mode });
+        }
+        return this.store.put('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
+      });
+      return { project: updated, added: createdAssets.length, enabledAdded };
+    } catch (error) {
+      for (const created of createdAssets) {
+        this.store.remove('assets', created.id);
+        try {
+          await unlink(resolveInsideDir(this.store.assetsDir, created.id + path.extname(created.url))).catch(() => {});
+        } catch { /* skip unsafe asset path */ }
+      }
+      throw error;
+    }
   }
-  deleteProject(projectId: string) {
+  private deleteProjectRows(projectId: string): string[] {
     this.project(projectId);
     for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
+    const files: string[] = [];
+    for (const a of this.store.list<Asset>('assets')) {
+      if (a.projectId === projectId) {
+        try { files.push(this.assetPath(a.id)); } catch { /* skip malformed/unsafe asset path */ }
+        this.store.remove('assets', a.id);
+      }
+    }
     this.store.remove('projects', projectId);
     this.store.deleteProjectSnapshots(projectId);
+    return files;
+  }
+  deleteProject(projectId: string) {
+    const files = this.store.transaction(() => this.deleteProjectRows(projectId));
+    for (const file of files) { try { unlinkSync(file); } catch { /* ignore missing file */ } }
   }
   addPreset(projectId: string, input: unknown) {
     const data = presetSchema.parse(input), p = this.project(projectId);
@@ -407,7 +494,7 @@ export class Studio {
     });
   }
   saveSettings(input: unknown) { const settings = settingsSchema.parse({ ...this.store.settings, ...settingsPatchSchema.parse(input) }); if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.'); this.store.setMeta('settings', settings); return settings; }
-  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...(s.generation ?? {}), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...pickStyleGeneration(s.generation), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const plan = agentPlanSchema.parse(input);
     const initialProject = this.project(plan.projectId);
@@ -492,15 +579,14 @@ export class Studio {
     });
     let savedPreset: StylePreset | null = null;
     if (data.savePresetName) {
-      const { stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, ...generation } = next;
       savedPreset = this.store.put<StylePreset>('styles', {
         id: id(),
         name: data.savePresetName,
-        stylePrompt,
-        qualityPrompt,
-        suffixPrompt,
-        negativePrompt,
-        generation,
+        stylePrompt: next.stylePrompt,
+        qualityPrompt: next.qualityPrompt,
+        suffixPrompt: next.suffixPrompt,
+        negativePrompt: next.negativePrompt,
+        generation: pickStyleGeneration(next),
       });
     }
     return { settings: next, savedPreset };

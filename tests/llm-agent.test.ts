@@ -1007,3 +1007,168 @@ test('single/folder agent run fails and stays resumable on abnormal finishReason
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('resumeRun prunes deleted target projects so completed or empty runs do not stay permanently resumable', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-resume-del-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio, { llmAgent: new LlmAgentManager({ retryDelaysMs: [5] }) });
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const pA = studio.createProject({ name: '캐릭터A', sheet: '시트A' });
+    const pB = studio.createProject({ name: '캐릭터B', sheet: '시트B' });
+    const pC = studio.createProject({ name: '캐릭터C', sheet: '시트C' });
+    const profile = store.addLlmProfile({
+      name: 'ResumeMock', provider: 'openai-compatible', baseUrl: 'https://mock-resume.example/v1', model: 'gpt-mock', apiKey: 'sk-res-1234',
+    });
+
+    // Case 1: 3 targets, A done, B deleted before resume, C still exists
+    const runId1 = 'run-deleted-mid';
+    store.saveLlmRun({
+      id: runId1,
+      mode: 'folder',
+      title: '폴더 실행',
+      profileId: profile.id,
+      profileName: profile.name,
+      model: profile.model,
+      status: 'interrupted',
+      startedAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+      instruction: '설계해 줘',
+      allowQueueGeneration: false,
+      concurrency: 1,
+      targetProjectIds: [pA.id, pB.id, pC.id],
+      completedProjectIds: [pA.id],
+      failedProjectIds: [pB.id],
+      resumable: true,
+      totalProjects: 3,
+      completedProjects: 1,
+      failedProjects: 1,
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      steps: [],
+      reply: '[캐릭터A]\n완료',
+    });
+    studio.deleteProject(pB.id);
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '캐릭터C 완료!' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const resumeRes1 = await origFetch(`${baseUrl}/api/llm/runs/${runId1}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(resumeRes1.status, 200);
+    const done1 = await waitForRunDone(baseUrl, runId1);
+    assert.equal(done1.status, 'completed');
+    assert.equal(done1.resumable, false, 'run must not remain resumable because of a deleted target project');
+    assert.equal(done1.totalProjects, 2);
+    assert.equal(done1.completedProjects, 2);
+    assert.deepEqual(done1.targetProjectIds, [pA.id, pC.id]);
+
+    // Case 2: All remaining targets were deleted before resume -> clears resumable flag instead of staying stuck forever
+    const pD = studio.createProject({ name: '캐릭터D', sheet: '시트D' });
+    const runId2 = 'run-deleted-all-remaining';
+    store.saveLlmRun({
+      id: runId2,
+      mode: 'folder',
+      title: '폴더 실행 2',
+      profileId: profile.id,
+      profileName: profile.name,
+      model: profile.model,
+      status: 'interrupted',
+      startedAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+      instruction: '설계해 줘',
+      allowQueueGeneration: false,
+      concurrency: 1,
+      targetProjectIds: [pA.id, pD.id],
+      completedProjectIds: [pA.id],
+      failedProjectIds: [],
+      resumable: true,
+      totalProjects: 2,
+      completedProjects: 1,
+      failedProjects: 0,
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      steps: [],
+      reply: '[캐릭터A]\n완료',
+    });
+    studio.deleteProject(pD.id);
+
+    const resumeRes2 = await origFetch(`${baseUrl}/api/llm/runs/${runId2}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(resumeRes2.status, 400);
+    const afterEmpty = await (await origFetch(`${baseUrl}/api/llm/runs/${runId2}`)).json() as LlmRunState;
+    assert.equal(afterEmpty.resumable, false, 'empty remaining resume must clear stuck resumable flag');
+    assert.equal(afterEmpty.totalProjects, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('createApp with custom port blocks that port while allowing local LLM profiles on default port 3210', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-custom-port-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const prevPort = process.env.NAI_STUDIO_PORT;
+  delete process.env.NAI_STUDIO_PORT;
+  const app = createApp(studio, { port: 4567 });
+  const { server, baseUrl } = await listenServer(app);
+
+  try {
+    const { csrfToken } = await (await fetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+
+    // Must block self port 4567
+    const blockedSelf = await fetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ name: 'Self', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:4567/v1', model: 'm', apiKey: '' }),
+    });
+    assert.equal(blockedSelf.status, 400);
+
+    // Must allow a local LLM proxy listening on 3210 when Studio itself is running on port 4567
+    const allowed3210 = await fetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ name: 'Local3210', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:3210/v1', model: 'm', apiKey: '' }),
+    });
+    assert.equal(allowed3210.status, 201);
+    const created = await allowed3210.json() as LlmProfile;
+
+    // PATCH must also allow port 3210 and block self port 4567
+    const patch3210 = await fetch(`${baseUrl}/api/llm/profiles/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ baseUrl: 'http://localhost:3210/v1' }),
+    });
+    assert.equal(patch3210.status, 200);
+
+    const patchSelf = await fetch(`${baseUrl}/api/llm/profiles/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ baseUrl: 'http://localhost:4567/v1' }),
+    });
+    assert.equal(patchSelf.status, 400);
+  } finally {
+    if (prevPort === undefined) delete process.env.NAI_STUDIO_PORT;
+    else process.env.NAI_STUDIO_PORT = prevPort;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

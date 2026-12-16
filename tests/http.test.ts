@@ -381,3 +381,11 @@ test('POST /api/projects/:id/assets and /api/import error warnings preserve UTF-
   const importRes = await brokenJson.json() as { warnings: string[] };
   assert.ok(importRes.warnings.some(w => w.includes('깨진_캐릭터.json')), `expected Korean filename in warning, got: ${JSON.stringify(importRes.warnings)}`);
 });
+
+test('HTTP accepts browser write requests from IPv6 loopback origin http://[::1]:port', async t => {
+  const f = await fixture(t);
+  const res = await f.request('/api/projects', 'POST', { name: 'IPv6 로컬 테스트' }, { Origin: 'http://[::1]:3210' });
+  assert.equal(res.status, 201, `Expected 201 for http://[::1]:3210 origin, got ${res.status}`);
+  const created = await res.json() as Project;
+  assert.equal(created.name, 'IPv6 로컬 테스트');
+});
