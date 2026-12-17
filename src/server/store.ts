@@ -21,8 +21,21 @@ function masterKey(dir: string): Buffer {
     const script = `Add-Type -AssemblyName System.Security; $v=[Convert]::FromBase64String([Console]::In.ReadToEnd()); $r=[Security.Cryptography.ProtectedData]::${operation}($v,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($r))`;
     return Buffer.from(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { input: value.toString('base64'), encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim(), 'base64');
   }
-  if (existsSync(filename)) { const data = readFileSync(filename); return windows ? dpapi(data, 'Unprotect') : data; }
-  const key = randomBytes(32); writeFileSync(filename, windows ? dpapi(key, 'Protect') : key, { mode: 0o600, flag: 'wx' }); return key;
+  const readExisting = () => {
+    const data = readFileSync(filename);
+    const unwrapped = windows ? dpapi(data, 'Unprotect') : data;
+    if (unwrapped.length !== 32) throw new Error('보안 키 파일이 손상되었습니다.');
+    return unwrapped;
+  };
+  if (existsSync(filename)) return readExisting();
+  const key = randomBytes(32);
+  try {
+    writeFileSync(filename, windows ? dpapi(key, 'Protect') : key, { mode: 0o600, flag: 'wx' });
+    return key;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    return readExisting();
+  }
 }
 
 export class Store {
@@ -34,7 +47,7 @@ export class Store {
   private cachedStateJson: string | null = null;
   private readonly key: Buffer;
   constructor(readonly dataDir: string, key?: Buffer) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.assetsDir = path.join(dataDir, 'assets'); this.exportsDir = path.join(dataDir, 'exports'); this.importsDir = path.join(dataDir, 'imports');
     for (const dir of [this.assetsDir, this.exportsDir, this.importsDir]) mkdirSync(dir, { recursive: true });
     this.key = key ?? masterKey(dataDir);

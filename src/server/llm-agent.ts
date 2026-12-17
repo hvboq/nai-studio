@@ -8,6 +8,7 @@ import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSch
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
+import { redactSecrets } from './security.js';
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
 const reasoningEffortSchema = z.enum(['default', 'none', 'low', 'medium', 'high']);
@@ -298,8 +299,7 @@ interface ProviderTurnResult {
 }
 
 function sanitizeMessage(msg: string, secret: string): string {
-  let out = msg;
-  if (secret && secret.length >= 4) out = out.split(secret).join('[REDACTED]');
+  const out = redactSecrets(msg, [secret]);
   return out.length > 500 ? `${out.slice(0, 500)}…` : out;
 }
 
@@ -1050,14 +1050,20 @@ export class LlmAgentManager {
     const initMessages = profile.provider === 'gemini'
       ? [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }]
       : [{ role: 'user', content: 'Reply with OK.' }];
-    const result = await callProviderTurn(
-      profile.provider, profile.baseUrl, profile.model, apiKey,
-      'You are a connectivity test. Reply briefly with OK.',
-      initMessages, [], AbortSignal.timeout(25_000),
-      extractTuning(profile),
-      this.selfPort,
-    );
-    return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
+    try {
+      const result = await callProviderTurn(
+        profile.provider, profile.baseUrl, profile.model, apiKey,
+        'You are a connectivity test. Reply briefly with OK.',
+        initMessages, [], AbortSignal.timeout(25_000),
+        extractTuning(profile),
+        this.selfPort,
+      );
+      return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
+    } catch (error) {
+      if (error instanceof StudioError) throw error;
+      const rawMsg = error instanceof Error ? error.message : '연결 테스트에 실패했습니다.';
+      throw new Error(sanitizeMessage(rawMsg, apiKey));
+    }
   }
 
   startRun(studio: Studio, rawInput: unknown): LlmRunState {

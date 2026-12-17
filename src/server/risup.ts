@@ -23,6 +23,15 @@ const RPACK_DECODE_MAP = Buffer.from(
 );
 
 const RISU_PRESET_KEY = createHash('sha256').update('risupreset').digest();
+const MAX_RISUP_INPUT_BYTES = 16 * 1024 * 1024;
+const MAX_RISUP_UNPACKED_BYTES = 32 * 1024 * 1024;
+const MAX_MSGPACK_DEPTH = 64;
+const MAX_MSGPACK_COLLECTION = 200_000;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeVarKey(key: string): boolean {
+  return key.length > 0 && !FORBIDDEN_KEYS.has(key);
+}
 
 function decodeRPack(input: Buffer): Buffer {
   const out = Buffer.allocUnsafe(input.length);
@@ -33,65 +42,80 @@ function decodeRPack(input: Buffer): Buffer {
 /** Minimal zero-dependency MessagePack decoder supporting RisuAI preset structures. */
 function decodeMsgpack(buf: Buffer): unknown {
   let offset = 0;
-  function read(): unknown {
-    if (offset >= buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
+  function ensure(n: number) {
+    if (offset + n > buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
+  }
+  function read(depth = 0): unknown {
+    if (depth > MAX_MSGPACK_DEPTH) throw new Error('MessagePack 중첩 깊이가 너무 깊습니다.');
+    ensure(1);
     const t = buf[offset++]!;
     if (t <= 0x7f) return t;
     if (t >= 0xe0) return t - 256;
-    if ((t & 0xf0) === 0x80) return readMap(t & 0x0f);
-    if ((t & 0xf0) === 0x90) return readArray(t & 0x0f);
+    if ((t & 0xf0) === 0x80) return readMap(t & 0x0f, depth);
+    if ((t & 0xf0) === 0x90) return readArray(t & 0x0f, depth);
     if ((t & 0xe0) === 0xa0) return readString(t & 0x1f);
     switch (t) {
       case 0xc0: return null;
       case 0xc2: return false;
       case 0xc3: return true;
-      case 0xc4: return readBin(buf[offset++]!);
-      case 0xc5: { const n = buf.readUInt16BE(offset); offset += 2; return readBin(n); }
-      case 0xc6: { const n = buf.readUInt32BE(offset); offset += 4; return readBin(n); }
-      case 0xca: { const v = buf.readFloatBE(offset); offset += 4; return v; }
-      case 0xcb: { const v = buf.readDoubleBE(offset); offset += 8; return v; }
-      case 0xcc: return buf[offset++]!;
-      case 0xcd: { const v = buf.readUInt16BE(offset); offset += 2; return v; }
-      case 0xce: { const v = buf.readUInt32BE(offset); offset += 4; return v; }
-      case 0xcf: { const v = Number(buf.readBigUInt64BE(offset)); offset += 8; return v; }
-      case 0xd0: return buf.readInt8(offset++);
-      case 0xd1: { const v = buf.readInt16BE(offset); offset += 2; return v; }
-      case 0xd2: { const v = buf.readInt32BE(offset); offset += 4; return v; }
-      case 0xd3: { const v = Number(buf.readBigInt64BE(offset)); offset += 8; return v; }
-      case 0xd9: return readString(buf[offset++]!);
-      case 0xda: { const n = buf.readUInt16BE(offset); offset += 2; return readString(n); }
-      case 0xdb: { const n = buf.readUInt32BE(offset); offset += 4; return readString(n); }
-      case 0xdc: { const n = buf.readUInt16BE(offset); offset += 2; return readArray(n); }
-      case 0xdd: { const n = buf.readUInt32BE(offset); offset += 4; return readArray(n); }
-      case 0xde: { const n = buf.readUInt16BE(offset); offset += 2; return readMap(n); }
-      case 0xdf: { const n = buf.readUInt32BE(offset); offset += 4; return readMap(n); }
+      case 0xc4: { ensure(1); return readBin(buf[offset++]!); }
+      case 0xc5: { ensure(2); const n = buf.readUInt16BE(offset); offset += 2; return readBin(n); }
+      case 0xc6: { ensure(4); const n = buf.readUInt32BE(offset); offset += 4; return readBin(n); }
+      case 0xca: { ensure(4); const v = buf.readFloatBE(offset); offset += 4; return v; }
+      case 0xcb: { ensure(8); const v = buf.readDoubleBE(offset); offset += 8; return v; }
+      case 0xcc: { ensure(1); return buf[offset++]!; }
+      case 0xcd: { ensure(2); const v = buf.readUInt16BE(offset); offset += 2; return v; }
+      case 0xce: { ensure(4); const v = buf.readUInt32BE(offset); offset += 4; return v; }
+      case 0xcf: { ensure(8); const v = Number(buf.readBigUInt64BE(offset)); offset += 8; return v; }
+      case 0xd0: { ensure(1); return buf.readInt8(offset++); }
+      case 0xd1: { ensure(2); const v = buf.readInt16BE(offset); offset += 2; return v; }
+      case 0xd2: { ensure(4); const v = buf.readInt32BE(offset); offset += 4; return v; }
+      case 0xd3: { ensure(8); const v = Number(buf.readBigInt64BE(offset)); offset += 8; return v; }
+      case 0xd9: { ensure(1); return readString(buf[offset++]!); }
+      case 0xda: { ensure(2); const n = buf.readUInt16BE(offset); offset += 2; return readString(n); }
+      case 0xdb: { ensure(4); const n = buf.readUInt32BE(offset); offset += 4; return readString(n); }
+      case 0xdc: { ensure(2); const n = buf.readUInt16BE(offset); offset += 2; return readArray(n, depth); }
+      case 0xdd: { ensure(4); const n = buf.readUInt32BE(offset); offset += 4; return readArray(n, depth); }
+      case 0xde: { ensure(2); const n = buf.readUInt16BE(offset); offset += 2; return readMap(n, depth); }
+      case 0xdf: { ensure(4); const n = buf.readUInt32BE(offset); offset += 4; return readMap(n, depth); }
       default: throw new Error(`지원하지 않는 MessagePack 태그입니다 (0x${t.toString(16)})`);
     }
   }
   function readBin(len: number): Buffer {
+    ensure(len);
     const slice = buf.subarray(offset, offset + len);
     offset += len;
     return slice;
   }
   function readString(len: number): string {
+    ensure(len);
     const s = buf.subarray(offset, offset + len).toString('utf8');
     offset += len;
     return s;
   }
-  function readArray(len: number): unknown[] {
+  function readArray(len: number, depth: number): unknown[] {
+    if (len > MAX_MSGPACK_COLLECTION || len > buf.length - offset) {
+      throw new Error('MessagePack 배열 크기가 허용 범위를 초과했습니다.');
+    }
     const arr: unknown[] = [];
-    for (let i = 0; i < len; i++) arr.push(read());
+    for (let i = 0; i < len; i++) arr.push(read(depth + 1));
     return arr;
   }
-  function readMap(len: number): Record<string, unknown> {
+  function readMap(len: number, depth: number): Record<string, unknown> {
+    if (len > MAX_MSGPACK_COLLECTION || len * 2 > buf.length - offset) {
+      throw new Error('MessagePack 맵 크기가 허용 범위를 초과했습니다.');
+    }
     const obj: Record<string, unknown> = {};
     for (let i = 0; i < len; i++) {
-      const k = String(read());
-      obj[k] = read();
+      const k = String(read(depth + 1));
+      const v = read(depth + 1);
+      if (!FORBIDDEN_KEYS.has(k)) {
+        Object.defineProperty(obj, k, { value: v, enumerable: true, writable: true, configurable: true });
+      }
     }
     return obj;
   }
-  return read();
+  return read(0);
 }
 
 function decryptRisuPresetBuffer(enc: Buffer): Buffer {
@@ -104,6 +128,9 @@ function decryptRisuPresetBuffer(enc: Buffer): Buffer {
 }
 
 function decodeRawRisuPresetObject(buffer: Buffer): Record<string, unknown> {
+  if (buffer.length > MAX_RISUP_INPUT_BYTES) {
+    throw new Error('RisuAI 프리셋 파일 크기는 16MB 이하여야 합니다.');
+  }
   // 1. Plain JSON preset
   const trimmed = buffer.toString('utf8').trim();
   if (trimmed.startsWith('{')) {
@@ -118,9 +145,9 @@ function decodeRawRisuPresetObject(buffer: Buffer): Record<string, unknown> {
   const rpacked = decodeRPack(buffer);
   for (const src of [rpacked, buffer]) {
     if (src.length >= 2 && src[0] === 0x1f && src[1] === 0x8b) {
-      try { candidates.push(gunzipSync(src)); } catch { /* ignore */ }
+      try { candidates.push(gunzipSync(src, { maxOutputLength: MAX_RISUP_UNPACKED_BYTES })); } catch { /* ignore */ }
     }
-    try { candidates.push(inflateSync(src)); } catch { /* ignore */ }
+    try { candidates.push(inflateSync(src, { maxOutputLength: MAX_RISUP_UNPACKED_BYTES })); } catch { /* ignore */ }
     candidates.push(src);
   }
 
@@ -190,8 +217,8 @@ export function parseRisuPresetFile(filename: string, buffer: Buffer): RisuPromp
   const controls = parseToggleDefinitions(String(rawObj.customPromptTemplateToggle ?? ''));
   const variables: Record<string, string> = {};
   for (const ctrl of controls) {
-    if (ctrl.kind === 'boolean' || ctrl.kind === 'select') variables[`toggle_${ctrl.key}`] = '0';
-    else if (ctrl.kind === 'text') variables[`toggle_${ctrl.key}`] = '';
+    if ((ctrl.kind === 'boolean' || ctrl.kind === 'select') && isSafeVarKey(`toggle_${ctrl.key}`)) variables[`toggle_${ctrl.key}`] = '0';
+    else if (ctrl.kind === 'text' && isSafeVarKey(`toggle_${ctrl.key}`)) variables[`toggle_${ctrl.key}`] = '';
   }
   // Merge templateDefaultVariables (key=value lines)
   const defVars = String(rawObj.templateDefaultVariables ?? '');
@@ -200,7 +227,7 @@ export function parseRisuPresetFile(filename: string, buffer: Buffer): RisuPromp
     if (eq <= 0) continue;
     const k = line.slice(0, eq).trim();
     const v = line.slice(eq + 1).trim();
-    if (k) variables[k] = v;
+    if (isSafeVarKey(k)) variables[k] = v;
   }
 
   let blocks: RisuPromptBlock[] = [];
@@ -365,12 +392,30 @@ function evalWhenCondition(header: string, vars: Record<string, string>): boolea
   const evalSingle = (parts: string[]): boolean => {
     if (!parts.length) return false;
     if (parts[0] === 'not') return !evalSingle(parts.slice(1));
-    if (parts[0] === 'toggle') return isTruthyCbs(vars[`toggle_${parts[1] ?? ''}`] ?? '0');
-    if (parts[0] === 'tis') return (vars[`toggle_${parts[1] ?? ''}`] ?? '0') === (parts[2] ?? '');
-    if (parts[0] === 'tisnot') return (vars[`toggle_${parts[1] ?? ''}`] ?? '0') !== (parts[2] ?? '');
-    if (parts[0] === 'var') return isTruthyCbs(vars[parts[1] ?? ''] ?? '');
-    if (parts[0] === 'vis') return (vars[parts[1] ?? ''] ?? '') === (parts[2] ?? '');
-    if (parts[0] === 'visnot') return (vars[parts[1] ?? ''] ?? '') !== (parts[2] ?? '');
+    if (parts[0] === 'toggle') {
+      const k = `toggle_${parts[1] ?? ''}`;
+      return isTruthyCbs(isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0');
+    }
+    if (parts[0] === 'tis') {
+      const k = `toggle_${parts[1] ?? ''}`;
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') === (parts[2] ?? '');
+    }
+    if (parts[0] === 'tisnot') {
+      const k = `toggle_${parts[1] ?? ''}`;
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') !== (parts[2] ?? '');
+    }
+    if (parts[0] === 'var') {
+      const k = parts[1] ?? '';
+      return isTruthyCbs(isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '');
+    }
+    if (parts[0] === 'vis') {
+      const k = parts[1] ?? '';
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') === (parts[2] ?? '');
+    }
+    if (parts[0] === 'visnot') {
+      const k = parts[1] ?? '';
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') !== (parts[2] ?? '');
+    }
     if (parts.length >= 3 && parts[1] === 'is') return parts[0] === parts[2];
     if (parts.length >= 3 && parts[1] === 'isnot') return parts[0] !== parts[2];
     return isTruthyCbs(parts[0]!);
@@ -390,8 +435,11 @@ export function evaluateCbs(
   variables: Record<string, string>,
   ctx: { char?: string; user?: string; userInput?: string } = {},
 ): string {
-  const vars: Record<string, string> = { ...variables };
-  const tempVars: Record<string, string> = {};
+  const vars: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [k, v] of Object.entries(variables)) {
+    if (isSafeVarKey(k)) vars[k] = v;
+  }
+  const tempVars: Record<string, string> = Object.create(null) as Record<string, string>;
 
   function evalInlineMacro(inner: string): string {
     const trimmed = inner.trim();
@@ -407,22 +455,24 @@ export function evaluateCbs(
     switch (cmd) {
       case 'getglobalvar': {
         const key = (parts[1] ?? '').trim();
-        return vars[key] ?? (key.startsWith('toggle_') ? '0' : '');
+        return (isSafeVarKey(key) && Object.hasOwn(vars, key) ? vars[key] : undefined) ?? (key.startsWith('toggle_') ? '0' : '');
       }
       case 'getvar': {
         const key = (parts[1] ?? '').trim();
-        return vars[key] ?? '';
+        return isSafeVarKey(key) && Object.hasOwn(vars, key) ? vars[key]! : '';
       }
       case 'setvar': {
         const key = (parts[1] ?? '').trim();
-        if (key) vars[key] = parts.slice(2).join('::');
+        if (isSafeVarKey(key)) vars[key] = parts.slice(2).join('::');
         return '';
       }
-      case 'gettempvar':
-        return tempVars[(parts[1] ?? '').trim()] ?? '';
+      case 'gettempvar': {
+        const key = (parts[1] ?? '').trim();
+        return isSafeVarKey(key) && Object.hasOwn(tempVars, key) ? tempVars[key]! : '';
+      }
       case 'settempvar': {
         const key = (parts[1] ?? '').trim();
-        if (key) tempVars[key] = parts.slice(2).join('::');
+        if (isSafeVarKey(key)) tempVars[key] = parts.slice(2).join('::');
         return '';
       }
       case 'equal':

@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { open, unlink } from 'node:fs/promises';
+import { open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { z } from 'zod';
 import type { Asset } from '../shared/types.js';
 import { promptContextFingerprint } from './design.js';
 import { Studio, StudioError } from './studio.js';
+import { assertNoNullByte, resolveInsideDir } from './path-safety.js';
 
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 8 * 1024 * 1024;
@@ -41,9 +42,20 @@ function context(studio: Studio, sourceAssetId: string) {
 }
 
 async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES) {
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
+  assertNoNullByte(filename);
+  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
   if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
-  const file = await open(filename, 'r');
+  let realPath: string;
+  try {
+    realPath = await realpath(filename);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('이미지 파일을 찾을 수 없습니다.', 404);
+    throw error;
+  }
+  if (/^(?:\\\\|\/\/)/.test(realPath) || /^\\\\[.?]\\/.test(realPath) || !/\.(png|jpe?g|webp)$/i.test(realPath)) {
+    throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
+  }
+  const file = await open(realPath, 'r');
   try {
     const info = await file.stat();
     if (!info.isFile() || info.size === 0 || info.size > maxBytes) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
@@ -121,7 +133,7 @@ export async function importEditedAsset(studio: Studio, args: unknown) {
   } catch (error) {
     // A source/project/preset deleted during IO must not leave an orphan edit or recreate a slot.
     studio.store.remove('assets', saved.id);
-    await unlink(path.join(studio.store.assetsDir, saved.id + path.extname(saved.url))).catch(() => {});
+    await unlink(resolveInsideDir(studio.store.assetsDir, saved.id + path.extname(saved.url))).catch(() => {});
     throw error;
   }
 }

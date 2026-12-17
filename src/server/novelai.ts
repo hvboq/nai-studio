@@ -1,6 +1,6 @@
-import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import type { Model, ReferenceMode, Settings } from '../shared/types.js';
+import { readSafeZip } from './zip-safety.js';
 
 /**
  * Protocol: https://image.novelai.net/docs/doc.json
@@ -381,12 +381,15 @@ async function decodeImage(body: Buffer, contentType: string): Promise<{ buffer:
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) throw new Error('Invalid base64');
     image = Buffer.from(base64, 'base64');
   } else if (body.length >= 4 && body.readUInt32LE(0) === 0x04034b50) {
-    const zip = new AdmZip(body);
-    const entries = zip.getEntries();
-    if (entries.length > 64) throw new Error('Too many archive entries');
-    const entry = entries.find(item => !item.isDirectory && /\.(png|webp)$/i.test(item.entryName));
-    if (!entry || entry.header.size <= 0 || entry.header.size > MAX_IMAGE_BYTES) throw new Error('Invalid archive image size');
-    image = entry.getData(); // Never extract paths to disk.
+    const files = readSafeZip(body, {
+      maxEntries: 64,
+      maxUnpackedBytes: MAX_RESPONSE_BYTES,
+      maxEntryBytes: MAX_IMAGE_BYTES,
+      maxCompressionRatio: 100,
+    });
+    const entry = [...files.entries()].find(([name]) => /\.(png|webp)$/i.test(name));
+    if (!entry || !entry[1].length || entry[1].length > MAX_IMAGE_BYTES) throw new Error('Invalid archive image size');
+    image = entry[1]; // Never extract paths to disk.
   }
   if (!image.length || image.length > MAX_IMAGE_BYTES) throw new Error('Invalid image size');
   const png = image.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));

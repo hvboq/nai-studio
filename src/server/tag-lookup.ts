@@ -176,7 +176,7 @@ function loadLocalDict(filename: string, label: string, dataDir?: string): Local
   }
   try {
     const buf = readFileSync(resolved);
-    const raw = resolved.endsWith('.gz') ? gunzipSync(buf).toString('utf8') : buf.toString('utf8');
+    const raw = resolved.endsWith('.gz') ? gunzipSync(buf, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8') : buf.toString('utf8');
     for (const line of raw.split(/\r?\n/)) {
       if (!line) continue;
       const m = LINE_RE.exec(line);

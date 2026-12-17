@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import AdmZip from 'adm-zip';
 import type { UpdateCheckResult } from '../shared/types.js';
+import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
+import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
@@ -114,6 +115,71 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
   }
 }
 
+async function readLimitedBuffer(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
+  }
+  if (!response.body) throw new Error('업데이트 응답 본문이 비어 있습니다.');
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, length);
+}
+
+/** Validate and apply an update ZIP buffer inside rootDir while blocking Zip Slip, bombs, and symlinks. */
+export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number {
+  const files = readSafeZip(zipBuffer, {
+    maxEntries: 5000,
+    maxUnpackedBytes: 150 * 1024 * 1024,
+    maxEntryBytes: 30 * 1024 * 1024,
+    maxCompressionRatio: 100,
+  });
+  if (!files.size) throw new Error('업데이트 압축 파일이 비어 있습니다.');
+
+  const seenPostStrip = new Set<string>();
+  const prepared: Array<{ dest: string; data: Buffer }> = [];
+  for (const [rawRel, data] of files) {
+    const parts = rawRel.split('/');
+    const rel = parts.length > 1 && !ALLOWED_FILES.has(parts[0]!) && !ALLOWED_PREFIXES.some(p => rawRel.startsWith(p))
+      ? validateArchiveEntryName(parts.slice(1).join('/'))
+      : rawRel;
+    if (!rel || rel.startsWith('data/') || rel.startsWith('node_modules/')) continue;
+    if (!ALLOWED_FILES.has(rel) && !ALLOWED_PREFIXES.some(prefix => rel.startsWith(prefix))) continue;
+    const lower = rel.toLocaleLowerCase('en-US');
+    if (seenPostStrip.has(lower)) {
+      throw new Error(`업데이트 압축 파일에 중복 경로가 있습니다: ${rel}`);
+    }
+    seenPostStrip.add(lower);
+    const dest = resolveInsideDir(rootDir, rel);
+    assertNoSymlinkInSubpathSync(rootDir, dest);
+    prepared.push({ dest, data });
+  }
+
+  if (!prepared.length) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
+  for (const { dest, data } of prepared) {
+    assertNoSymlinkInSubpathSync(rootDir, dest);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, data);
+  }
+  return prepared.length;
+}
+
 export async function applyGithubUpdate(rootDir: string, configuredRepo?: string): Promise<{ updatedTo: string; filesWritten: number }> {
   const info = await checkGithubUpdate(rootDir, configuredRepo, true);
   if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
@@ -142,38 +208,12 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
     }
     if (!res || (res.status >= 300 && res.status < 400)) throw new Error('업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.');
     if (!res.ok) throw new Error(`업데이트 파일 다운로드 실패 (${res.status})`);
-    const ab = await res.arrayBuffer();
-    if (ab.byteLength > 30 * 1024 * 1024) throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
-    zipBuffer = Buffer.from(ab);
+    zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
   } finally {
     clearTimeout(timer);
   }
 
-  const zip = new AdmZip(zipBuffer);
-  const entries = zip.getEntries().filter(e => !e.isDirectory);
-  if (!entries.length) throw new Error('업데이트 압축 파일이 비어 있습니다.');
-
-  // Strip optional single top-level folder (e.g. "NAI-Studio-v0.3.1/dist/...")
-  const normalized = entries.map(entry => {
-    const raw = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-    const parts = raw.split('/');
-    const rel = parts.length > 1 && !ALLOWED_FILES.has(parts[0]!) && !ALLOWED_PREFIXES.some(p => raw.startsWith(p))
-      ? parts.slice(1).join('/')
-      : raw;
-    return { entry, rel };
-  });
-
-  let filesWritten = 0;
-  for (const { entry, rel } of normalized) {
-    if (!rel || rel.includes('..') || rel.startsWith('data/') || rel.startsWith('node_modules/')) continue;
-    if (!ALLOWED_FILES.has(rel) && !ALLOWED_PREFIXES.some(prefix => rel.startsWith(prefix))) continue;
-    const dest = path.resolve(rootDir, rel);
-    if (!dest.startsWith(path.resolve(rootDir) + path.sep)) continue;
-    mkdirSync(path.dirname(dest), { recursive: true });
-    writeFileSync(dest, entry.getData());
-    filesWritten++;
-  }
-  if (filesWritten === 0) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
+  const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);
   cached = null;
   return { updatedTo: info.latestVersion, filesWritten };
 }

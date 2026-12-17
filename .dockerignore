@@ -18,5 +18,9 @@ scripts
 *.log
 *.sqlite*
 *.dpapi
+*.key
+vault.key
+server.lock
+*.pem
 *-token
 README.md
