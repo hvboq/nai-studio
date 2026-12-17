@@ -11,9 +11,8 @@ export function FolderSelect({ folders, value, onChange, label = '저장할 폴�
 
 export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClose, onSaved, onRemoved, refresh }: { folder?: ProjectFolder; count: number; styles?: StylePreset[]; onOpenRollback?: () => void; onClose: () => void; onSaved: (folder: ProjectFolder) => void; onRemoved: (id: string) => void; refresh: () => Promise<void> }) {
   const [name, setName] = useState(folder?.name ?? '');
-  const [stylePresetId, setStylePresetId] = useState<string>(() =>
-    folder?.stylePresetId && styles.some(s => s.id === folder.stylePresetId) ? folder.stylePresetId : '',
-  );
+  const [stylePresetId, setStylePresetId] = useState<string>(folder?.stylePresetId ?? '');
+  const validStylePresetId = stylePresetId && styles.some(s => s.id === stylePresetId) ? stylePresetId : '';
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [styleNotice, setStyleNotice] = useState('');
   const [confirmAll, setConfirmAll] = useState(false);
@@ -32,7 +31,7 @@ export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClo
         label="이 폴더에 적용할 화풍 프리셋"
         hint={styles.length ? '설정 → 화풍·퀄리티 보관함에 저장해 둔 프리셋을 폴더에 일괄 지정할 수 있어요. 앞으로 이 폴더에 추가되는 새 캐릭터도 기본으로 따라와요.' : '먼저 [설정 → 화풍·퀄리티]에서 화풍 프리셋을 1개 이상 보관해 주세요.'}
       >
-        <select value={stylePresetId} onChange={e => { setStylePresetId(e.target.value); setStyleNotice(''); }}>
+        <select value={validStylePresetId} onChange={e => { setStylePresetId(e.target.value); setStyleNotice(''); }}>
           <option value="">스튜디오 기본 화풍 사용 (지정 해제)</option>
           {styles.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
         </select>
@@ -45,7 +44,7 @@ export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClo
       <div className="button-row end">
         <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
           const res = await api<{ updated: number; skipped: number }>(`/api/folders/${folder.id}/style`, 'POST', {
-            stylePresetId: stylePresetId || null,
+            stylePresetId: validStylePresetId || null,
             overwriteExisting,
           });
           await refresh();

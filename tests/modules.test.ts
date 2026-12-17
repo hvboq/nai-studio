@@ -15,10 +15,11 @@ import { createApp } from '../src/server/index.js';
 import { getAssetForEdit } from '../src/server/codex-repair.js';
 import { makeCodexRepairRequest } from '../src/shared/codex-request.js';
 import { FolderDialog } from '../src/ui/FolderDialogs.js';
+import { Button } from '../src/ui/components.js';
 import { isNewerVersion, normalizeGithubRepo } from '../src/server/updater.js';
 import { mechanicalPlan } from './helpers.js';
 import sharp from 'sharp';
-import type { Asset, GuideModule, Job, StylePreset } from '../src/shared/types.js';
+import type { Asset, GuideModule, Job, ProjectFolder, StylePreset } from '../src/shared/types.js';
 
 test('default guide modules seed, edit, toggle, and flow into get_design_brief', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-modules-'));
@@ -653,5 +654,170 @@ test('deleting a style preset clears dangling folder/project stylePresetId refer
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('FolderDialog preserves valid folder.stylePresetId when styles load asynchronously and sanitizes deleted styles', async () => {
+  type FolderDialogProps = Parameters<typeof FolderDialog>[0];
+  const validStyle: StylePreset = {
+    id: 'style-async-1',
+    name: '수채화 화풍',
+    stylePrompt: 'watercolor',
+    qualityPrompt: '',
+    suffixPrompt: '',
+    negativePrompt: '',
+  };
+  const collectText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(collectText).join('');
+    if (React.isValidElement<{ children?: unknown }>(node)) return collectText(node.props.children);
+    return '';
+  };
+  const findElement = (
+    node: unknown,
+    predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
+  ): React.ReactElement<Record<string, unknown>> | undefined => {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const found = findElement(child, predicate);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    if (!React.isValidElement<Record<string, unknown>>(node)) return undefined;
+    if (predicate(node)) return node;
+    return findElement(node.props.children, predicate);
+  };
+  const mountFolderDialog = () => {
+    const internals = (React as unknown as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown } })
+      .__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    const states: unknown[] = [];
+    return (props: FolderDialogProps) => {
+      const prevDispatcher = internals.H;
+      let hookIndex = 0;
+      internals.H = {
+        useState: (init: unknown) => {
+          const idx = hookIndex++;
+          if (idx >= states.length) {
+            states[idx] = typeof init === 'function' ? (init as () => unknown)() : init;
+          }
+          return [
+            states[idx],
+            (next: unknown) => {
+              states[idx] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(states[idx]) : next;
+            },
+          ];
+        },
+      };
+      try {
+        return FolderDialog(props);
+      } finally {
+        internals.H = prevDispatcher;
+      }
+    };
+  };
+  const baseProps = (folder: ProjectFolder, styles: StylePreset[]): FolderDialogProps => ({
+    folder,
+    count: 1,
+    styles,
+    refresh: async () => {},
+    onClose: () => {},
+    onSaved: () => {},
+    onRemoved: () => {},
+  });
+
+  const capturedPosts: Array<{ url: string; body: unknown }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === '/api/session') {
+      return new Response(JSON.stringify({ csrfToken: 'test-csrf' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/style') && init?.method === 'POST') {
+      capturedPosts.push({ url, body: JSON.parse(String(init.body ?? 'null')) });
+      return new Response(JSON.stringify({ updated: 1, skipped: 0 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected fetch in FolderDialog test: ${url}`);
+  }) as typeof fetch;
+
+  const clickApply = async (tree: React.ReactElement) => {
+    const applyBtn = findElement(tree, el => el.type === Button && collectText(el.props.children).includes('폴더에 화풍 적용'));
+    assert.ok(applyBtn && typeof applyBtn.props.onClick === 'function');
+    (applyBtn.props.onClick as () => void)();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  };
+  const getSelect = (tree: React.ReactElement) => {
+    const select = findElement(tree, el => el.type === 'select');
+    assert.ok(select);
+    return select;
+  };
+
+  try {
+    // 1. Async styles arrival preserves valid folder.stylePresetId and does not wipe it on Apply
+    const folderValid: ProjectFolder = {
+      id: 'f-async',
+      name: '비동기 폴더',
+      stylePresetId: validStyle.id,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const renderAsync = mountFolderDialog();
+    let tree = renderAsync(baseProps(folderValid, []));
+    assert.equal(getSelect(tree).props.value, '');
+    tree = renderAsync(baseProps(folderValid, [validStyle]));
+    assert.equal(getSelect(tree).props.value, validStyle.id);
+    await clickApply(tree);
+    assert.deepEqual(capturedPosts.at(-1), {
+      url: '/api/folders/f-async/style',
+      body: { stylePresetId: validStyle.id, overwriteExisting: false },
+    });
+
+    // 2. Deleted stylePresetId once styles load still sanitizes safely to '' / null
+    const folderDeleted: ProjectFolder = { ...folderValid, id: 'f-deleted', stylePresetId: 'deleted-style-uuid' };
+    const renderDeleted = mountFolderDialog();
+    tree = renderDeleted(baseProps(folderDeleted, []));
+    assert.equal(getSelect(tree).props.value, '');
+    tree = renderDeleted(baseProps(folderDeleted, [validStyle]));
+    assert.equal(getSelect(tree).props.value, '');
+    await clickApply(tree);
+    assert.deepEqual(capturedPosts.at(-1), {
+      url: '/api/folders/f-deleted/style',
+      body: { stylePresetId: null, overwriteExisting: false },
+    });
+
+    // 3. Explicit user clear to '' stays '' across subsequent styles updates
+    const folderClear: ProjectFolder = { ...folderValid, id: 'f-clear' };
+    const renderClear = mountFolderDialog();
+    tree = renderClear(baseProps(folderClear, [validStyle]));
+    assert.equal(getSelect(tree).props.value, validStyle.id);
+    (getSelect(tree).props.onChange as (event: { target: { value: string } }) => void)({ target: { value: '' } });
+    tree = renderClear(baseProps(folderClear, [validStyle]));
+    assert.equal(getSelect(tree).props.value, '');
+    await clickApply(tree);
+    assert.deepEqual(capturedPosts.at(-1), {
+      url: '/api/folders/f-clear/style',
+      body: { stylePresetId: null, overwriteExisting: false },
+    });
+
+    // 4. Style deleted while dialog is open sanitizes to '' / null
+    const folderRemovedLive: ProjectFolder = { ...folderValid, id: 'f-removed-live' };
+    const renderLive = mountFolderDialog();
+    tree = renderLive(baseProps(folderRemovedLive, [validStyle]));
+    assert.equal(getSelect(tree).props.value, validStyle.id);
+    tree = renderLive(baseProps(folderRemovedLive, []));
+    assert.equal(getSelect(tree).props.value, '');
+    await clickApply(tree);
+    assert.deepEqual(capturedPosts.at(-1), {
+      url: '/api/folders/f-removed-live/style',
+      body: { stylePresetId: null, overwriteExisting: false },
+    });
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
