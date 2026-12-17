@@ -10,7 +10,7 @@ import { Studio, StudioError } from './studio.js';
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 8 * 1024 * 1024;
 const MAX_PIXELS = 40_000_000;
-const assetId = z.string().uuid();
+const assetId = z.uuid();
 export const getAssetForEditSchema = z.object({ assetId }).strict();
 export const importEditedAssetSchema = z.object({
   sourceAssetId: assetId,

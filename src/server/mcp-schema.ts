@@ -1,10 +1,9 @@
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
 /** Advertise one primitive type; retain legacy null calls without changing the internal/UI schema. */
 export const mcpFolderId = z.preprocess(value => value === null ? 'unfiled' : value,
-  z.string().min(1).max(36).refine(value => value === 'unfiled' || z.string().uuid().safeParse(value).success, '폴더 UUID 또는 unfiled를 사용하세요.')
+  z.string().min(1).max(36).refine(value => value === 'unfiled' || z.uuid().safeParse(value).success, '폴더 UUID 또는 unfiled를 사용하세요.')
     .describe('폴더 UUID. 미분류는 문자열 unfiled를 사용합니다.'))
   .transform(value => value === 'unfiled' ? null : value);
 
@@ -24,8 +23,8 @@ function stripNestedAdditionalProperties(node: unknown, isRoot = true): void {
 }
 
 /** Risu/model bridges may drop $ref-only properties or truncate deep schemas. Render each occurrence and relax nested additionalProperties for discovery; tools/call still validates strictly with Zod. */
-export function inlineToolSchema(schema: z.ZodTypeAny): Tool['inputSchema'] {
-  const result = zodToJsonSchema(schema, { $refStrategy: 'none', target: 'jsonSchema7', effectStrategy: 'input' });
+export function inlineToolSchema(schema: z.ZodType): Tool['inputSchema'] {
+  const result = z.toJSONSchema(schema, { target: 'draft-07', io: 'input', reused: 'inline' });
   if (!('type' in result) || result.type !== 'object') throw new Error('MCP 도구 입력은 객체여야 합니다.');
   stripNestedAdditionalProperties(result, true);
   return result as Tool['inputSchema'];
