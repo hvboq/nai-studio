@@ -1360,8 +1360,12 @@ export class LlmAgentManager {
 
     if (!remainingTargets.length) {
       if (deletedIds.size > 0 || existing.resumable) {
+        const nextStatus: LlmRunState['status'] = completedIds.length > 0 ? 'completed' : 'cancelled';
         const cleaned: LlmRunState = {
           ...existing,
+          status: nextStatus,
+          completedAt: existing.completedAt ?? now(),
+          error: undefined,
           targetProjectIds: prunedTargetIds,
           failedProjectIds: prunedFailedIds,
           totalProjects: prunedTargetIds.length,
@@ -1371,7 +1375,11 @@ export class LlmAgentManager {
         if (activeEntry) activeEntry.state = cleaned;
         this.persist(studio, cleaned);
       }
-      throw new StudioError('이미 모든 캐릭터 작업이 완료되었어요.');
+      throw new StudioError(
+        completedIds.length === 0 && deletedIds.size > 0
+          ? '남은 대상 캐릭터가 모두 삭제되어 이어서 진행할 수 없어요.'
+          : '이미 모든 캐릭터 작업이 완료되었어요.',
+      );
     }
 
     const profiles = studio.store.listLlmProfiles();

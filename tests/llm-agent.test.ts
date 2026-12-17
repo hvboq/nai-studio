@@ -1111,8 +1111,103 @@ test('resumeRun prunes deleted target projects so completed or empty runs do not
     });
     assert.equal(resumeRes2.status, 400);
     const afterEmpty = await (await origFetch(`${baseUrl}/api/llm/runs/${runId2}`)).json() as LlmRunState;
+    const dbRun2 = store.getLlmRun(runId2)!;
     assert.equal(afterEmpty.resumable, false, 'empty remaining resume must clear stuck resumable flag');
     assert.equal(afterEmpty.totalProjects, 1);
+    assert.equal(afterEmpty.status, 'completed');
+    assert.equal(dbRun2.status, 'completed');
+    assert.equal(afterEmpty.completedProjects, 1);
+    assert.equal(afterEmpty.failedProjects, 0);
+    assert.ok(dbRun2.completedAt);
+
+    // Case 3: All remaining targets deleted with 0 completed from interrupted run -> transitions to terminal cancelled
+    const pE = studio.createProject({ name: '캐릭터E', sheet: '시트E' });
+    const runId3 = 'run-deleted-zero-completed';
+    store.saveLlmRun({
+      id: runId3,
+      mode: 'folder',
+      title: '폴더 실행 3',
+      profileId: profile.id,
+      profileName: profile.name,
+      model: profile.model,
+      status: 'interrupted',
+      startedAt: new Date().toISOString(),
+      instruction: '설계해 줘',
+      allowQueueGeneration: false,
+      concurrency: 1,
+      targetProjectIds: [pE.id],
+      completedProjectIds: [],
+      failedProjectIds: [],
+      resumable: true,
+      totalProjects: 1,
+      completedProjects: 0,
+      failedProjects: 0,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      steps: [],
+      reply: '',
+    });
+    studio.deleteProject(pE.id);
+
+    const resumeRes3 = await origFetch(`${baseUrl}/api/llm/runs/${runId3}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(resumeRes3.status, 400);
+    const afterZero = await (await origFetch(`${baseUrl}/api/llm/runs/${runId3}`)).json() as LlmRunState;
+    const dbRun3 = store.getLlmRun(runId3)!;
+    assert.equal(afterZero.status, 'cancelled');
+    assert.equal(dbRun3.status, 'cancelled');
+    assert.equal(afterZero.resumable, false);
+    assert.equal(afterZero.totalProjects, 0);
+    assert.equal(afterZero.completedProjects, 0);
+    assert.equal(afterZero.failedProjects, 0);
+    assert.deepEqual(afterZero.targetProjectIds, []);
+    assert.ok(afterZero.completedAt);
+    assert.ok(dbRun3.completedAt);
+
+    // Case 4: In-memory failed run whose only target was deleted before resume -> updates both in-memory & DB to cancelled and clears error
+    const pF = studio.createProject({ name: '캐릭터F', sheet: '시트F' });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      return new Response(JSON.stringify({ error: { message: 'Bad Request' } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const startResF = await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'single', projectId: pF.id, instruction: '설계해 줘' }),
+    });
+    assert.equal(startResF.status, 201);
+    const startedF = await startResF.json() as LlmRunState;
+    const failedF = await waitForRunDone(baseUrl, startedF.id);
+    assert.equal(failedF.status, 'failed');
+    assert.equal(failedF.resumable, true);
+    assert.ok(failedF.error);
+
+    studio.deleteProject(pF.id);
+    const resumeRes4 = await origFetch(`${baseUrl}/api/llm/runs/${startedF.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(resumeRes4.status, 400);
+    const afterFailedDeleted = await (await origFetch(`${baseUrl}/api/llm/runs/${startedF.id}`)).json() as LlmRunState;
+    const dbRun4 = store.getLlmRun(startedF.id)!;
+    assert.equal(afterFailedDeleted.status, 'cancelled');
+    assert.equal(dbRun4.status, 'cancelled');
+    assert.equal(afterFailedDeleted.resumable, false);
+    assert.equal(afterFailedDeleted.totalProjects, 0);
+    assert.equal(afterFailedDeleted.completedProjects, 0);
+    assert.equal(afterFailedDeleted.failedProjects, 0);
+    assert.equal(afterFailedDeleted.error, undefined);
+    assert.equal(dbRun4.error, undefined);
+    assert.ok(afterFailedDeleted.completedAt);
+    assert.ok(dbRun4.completedAt);
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));
