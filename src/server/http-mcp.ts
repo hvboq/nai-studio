@@ -1,20 +1,12 @@
 import express, { type Request, type Response } from 'express';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ZodError } from 'zod';
 import { StudioError } from './studio.js';
 import { createStudioMcpServer, studioMcpResult } from './mcp-server.js';
+import { loadHexToken, redactSecrets, sameSecret } from './security.js';
 
-const tokenPattern = /^[a-f0-9]{64}$/;
 const risuOrigins = new Set(['https://risuai.net', 'tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost']);
 const corsHeaders = ['content-type', 'accept', 'authorization', 'mcp-protocol-version', 'mcp-session-id'];
-
-function sameToken(a: string, b: string) {
-  const aa = Buffer.from(a), bb = Buffer.from(b);
-  return aa.length === bb.length && timingSafeEqual(aa, bb);
-}
 
 function allowedOrigin(origin: string) {
   if (risuOrigins.has(origin)) return true;
@@ -24,37 +16,22 @@ function allowedOrigin(origin: string) {
   } catch { return false; }
 }
 
-function loadToken(dataDir: string) {
-  const filename = path.join(dataDir, 'http-mcp-token');
-  let token: string;
-  try { token = readFileSync(filename, 'utf8').trim(); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    token = randomBytes(32).toString('hex');
-    try { writeFileSync(filename, token, { flag: 'wx', mode: 0o600 }); }
-    catch (writeError) {
-      if ((writeError as NodeJS.ErrnoException).code !== 'EEXIST') throw writeError;
-      token = readFileSync(filename, 'utf8').trim();
-    }
-  }
-  if (!tokenPattern.test(token)) throw new Error('HTTP MCP 연결 인증 파일이 손상되었습니다.');
-  return token;
-}
-
 function rpcError(res: Response, status: number, message: string, code = -32000) {
   return res.status(status).json({ jsonrpc: '2.0', error: { code, message }, id: null });
 }
 
 /** A separate capability URL lets URL-only MCP clients connect without exposing the internal automation token. */
 export function createHttpMcp(dataDir: string, dispatch: (tool: string, args: unknown) => Promise<unknown>) {
-  const token = loadToken(dataDir);
+  const token = loadHexToken(dataDir, 'http-mcp-token', 'HTTP MCP 연결 인증 파일이 손상되었습니다.');
   const router = express.Router();
   router.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     const match = /^\/([a-f0-9]{64})$/.exec(req.path);
-    if (!match || !sameToken(match[1], token)) return rpcError(res, 403, 'HTTP MCP 연결 인증이 필요합니다.');
+    if (!match || !sameSecret(match[1], token)) return rpcError(res, 403, 'HTTP MCP 연결 인증이 필요합니다.');
     const origin = req.get('origin');
+    const fetchSite = req.get('sec-fetch-site')?.toLowerCase();
     if (origin && !allowedOrigin(origin)) return rpcError(res, 403, '허용되지 않은 요청 출처입니다.');
+    if (!origin && fetchSite === 'cross-site') return rpcError(res, 403, '허용되지 않은 요청 출처입니다.');
     res.vary('Origin');
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -81,9 +58,9 @@ export function createHttpMcp(dataDir: string, dispatch: (tool: string, args: un
     const server = createStudioMcpServer(async (tool, args) => {
       try { return studioMcpResult(tool, await dispatch(tool, args)); }
       catch (error) {
-        const message = error instanceof ZodError ? error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('\n')
+        const rawMessage = error instanceof ZodError ? error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('\n')
           : error instanceof StudioError ? error.message : '작업을 처리하지 못했습니다. Nyoru Studio에서 상태를 확인하세요.';
-        return studioMcpResult(tool, { error: message }, true);
+        return studioMcpResult(tool, { error: redactSecrets(rawMessage, [token]) }, true);
       }
     }, 'http');
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -108,5 +85,6 @@ export function createHttpMcp(dataDir: string, dispatch: (tool: string, args: un
   return {
     router,
     integration: (port: number) => ({ url: `http://127.0.0.1:${port}/mcp/${token}`, transport: 'streamable-http' as const }),
+    redact: (message: string) => redactSecrets(message, [token]),
   };
 }

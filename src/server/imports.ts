@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
+import { gunzipSync, inflateSync } from 'node:zlib';
 import tar from 'tar-stream';
 import type { StylePreset } from '../shared/types.js';
+import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 export interface ImportedPreset { key: string; label: string; prompt: string; negativePrompt?: string; enabled?: boolean }
 export interface ImportedImage { filename: string; buffer: Buffer; presetKey?: string; kind?: 'imported' | 'reference' }
@@ -37,78 +38,12 @@ function safeSuggestedName(value: string, result: ImportResult, label: string): 
 }
 
 /** Archives stay in memory. Refuse ambiguous paths and all links before reading their contents. */
-function archiveName(input: string): string {
-  if (input.includes('\0') || input.includes('\uFFFD')) throw new Error('압축 파일에 잘못된 경로 이름이 있습니다.');
-  const name = input.replaceAll('\\', '/');
-  if (name.startsWith('/') || /^[A-Za-z]:/u.test(name)) throw new Error(`압축 파일의 절대 경로는 허용되지 않습니다: ${input}`);
-  const parts = name.split('/');
-  if (parts.includes('..')) throw new Error(`압축 파일의 상위 경로는 허용되지 않습니다: ${input}`);
-  return parts.filter(part => part !== '' && part !== '.').join('/');
-}
-
-const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
-  let value = index;
-  for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  return value >>> 0;
-});
-function crc32(buffer: Buffer): number {
-  let crc = 0xffffffff;
-  for (const byte of buffer) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-/** Read central directory sizes before bounded inflation; never trust a ZIP's file extension. */
 function readZip(buffer: Buffer): Archive {
-  let eocd = -1;
-  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65557); i--) {
-    if (buffer.readUInt32LE(i) === 0x06054b50 && i + 22 + buffer.readUInt16LE(i + 20) === buffer.length) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error('손상되었거나 지원하지 않는 ZIP 파일입니다.');
-  const count = buffer.readUInt16LE(eocd + 10);
-  const cdSize = buffer.readUInt32LE(eocd + 12);
-  const cdStart = buffer.readUInt32LE(eocd + 16);
-  if (buffer.readUInt16LE(eocd + 4) || buffer.readUInt16LE(eocd + 6) || buffer.readUInt16LE(eocd + 8) !== count || count === 0xffff || cdStart === 0xffffffff || cdSize === 0xffffffff) throw new Error('분할 ZIP/ZIP64는 지원하지 않습니다.');
-  if (count > IMPORT_LIMITS.entries || cdStart + cdSize > eocd) throw new Error('ZIP 항목 수나 디렉터리가 허용 범위를 넘었습니다.');
-  let offset = cdStart;
-  let total = 0;
-  const names = new Set<string>();
-  const descriptors: Array<{ name: string; start: number; end: number; size: number; method: number; crc: number; directory: boolean }> = [];
-  for (let i = 0; i < count; i++) {
-    if (offset + 46 > cdStart + cdSize || buffer.readUInt32LE(offset) !== 0x02014b50) throw new Error('잘못된 ZIP 디렉터리입니다.');
-    const flags = buffer.readUInt16LE(offset + 8), method = buffer.readUInt16LE(offset + 10);
-    const expectedCrc = buffer.readUInt32LE(offset + 16), compressed = buffer.readUInt32LE(offset + 20), size = buffer.readUInt32LE(offset + 24);
-    const nameLength = buffer.readUInt16LE(offset + 28), extraLength = buffer.readUInt16LE(offset + 30), commentLength = buffer.readUInt16LE(offset + 32);
-    const attributes = buffer.readUInt32LE(offset + 38), local = buffer.readUInt32LE(offset + 42);
-    const end = offset + 46 + nameLength + extraLength + commentLength;
-    if (end > cdStart + cdSize || compressed === 0xffffffff || size === 0xffffffff || local === 0xffffffff) throw new Error('잘못된 ZIP 항목 또는 ZIP64 항목입니다.');
-    if ((flags & 1) || ![0, 8].includes(method)) throw new Error('암호화되었거나 지원하지 않는 ZIP 압축 방식입니다.');
-    const unixType = (attributes >>> 16) & 0xf000;
-    if (unixType && ![0x8000, 0x4000].includes(unixType)) throw new Error('ZIP의 심볼릭 링크/특수 파일은 허용되지 않습니다.');
-    const rawName = buffer.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
-    const name = archiveName(rawName);
-    const directory = rawName.endsWith('/') || unixType === 0x4000;
-    if (name && names.has(name.toLocaleLowerCase('en-US'))) throw new Error(`ZIP에 중복 경로가 있습니다: ${name}`);
-    if (name) names.add(name.toLocaleLowerCase('en-US'));
-    total += size;
-    if (total > IMPORT_LIMITS.unpackedBytes) throw new Error('압축 해제 용량이 500 MB를 넘습니다.');
-    if (local + 30 > cdStart || buffer.readUInt32LE(local) !== 0x04034b50) throw new Error('잘못된 ZIP 로컬 헤더입니다.');
-    const localNameLength = buffer.readUInt16LE(local + 26), localExtra = buffer.readUInt16LE(local + 28);
-    const start = local + 30 + localNameLength + localExtra;
-    if (start + compressed > cdStart || start > cdStart || buffer.readUInt16LE(local + 8) !== method || buffer.readUInt16LE(local + 6) !== flags) throw new Error('ZIP 항목 경계 또는 헤더가 일치하지 않습니다.');
-    if (buffer.subarray(local + 30, local + 30 + localNameLength).toString('utf8') !== rawName) throw new Error('ZIP 항목 이름이 일치하지 않습니다.');
-    descriptors.push({ name, start, end: start + compressed, size, method, crc: expectedCrc, directory });
-    offset = end;
-  }
-  if (offset !== cdStart + cdSize) throw new Error('지원하지 않는 ZIP 디렉터리 확장입니다.');
-  const files: Archive = new Map();
-  for (const item of descriptors) {
-    if (item.directory || !item.name) { if (item.size !== 0) throw new Error('디렉터리에 파일 데이터가 있습니다.'); continue; }
-    const compressed = buffer.subarray(item.start, item.end);
-    const output = item.method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, { maxOutputLength: Math.max(1, item.size) });
-    if (output.length !== item.size || crc32(output) !== item.crc) throw new Error(`ZIP 데이터가 손상되었습니다: ${item.name}`);
-    files.set(item.name, output);
-  }
-  return files;
+  return readSafeZip(buffer, {
+    maxEntries: IMPORT_LIMITS.entries,
+    maxUnpackedBytes: IMPORT_LIMITS.unpackedBytes,
+    maxCompressionRatio: 100,
+  });
 }
 
 async function readTar(buffer: Buffer): Promise<Archive> {
@@ -123,7 +58,7 @@ async function readTar(buffer: Buffer): Promise<Archive> {
       try {
         if (++count > IMPORT_LIMITS.entries) throw new Error('압축 파일 항목이 10,000개를 넘습니다.');
         if (header.type !== 'file' && header.type !== 'directory') throw new Error('TAR의 링크/특수 파일은 허용되지 않습니다.');
-        const name = archiveName(header.name);
+        const name = validateArchiveEntryName(header.name);
         if (name && seen.has(name.toLocaleLowerCase('en-US'))) throw new Error(`TAR에 중복 경로가 있습니다: ${name}`);
         if (name) seen.add(name.toLocaleLowerCase('en-US'));
         const size = header.size ?? 0;
@@ -279,7 +214,7 @@ function importCard(value: JsonObject, result: ImportResult, source: string, fil
       const uri = str(asset.uri);
       if (/^https?:/iu.test(uri)) { warn(result, `${name}: 외부 주소의 에셋은 다운로드하지 않았습니다: ${uri}`); continue; }
       if (!/^(?:embeded|embedded):\/\//iu.test(uri)) continue;
-      const relative = archiveName(uri.replace(/^(?:embeded|embedded):\/\//iu, ''));
+      const relative = validateArchiveEntryName(uri.replace(/^(?:embeded|embedded):\/\//iu, ''));
       const entry = `${prefix}${relative}`;
       const bytes = files.get(entry);
       if (!bytes) { warn(result, `${name}: 카드가 참조한 에셋을 찾지 못했습니다: ${relative}`); continue; }
@@ -376,6 +311,9 @@ export async function parseImport(filename: string, buffer: Buffer): Promise<Imp
   if (buffer.length >= 4 && [0x04034b50, 0x06054b50].includes(buffer.readUInt32LE(0))) { importArchive(readZip(buffer), result, basename(filename)); return result; }
   if (buffer[0] === 0x1f && buffer[1] === 0x8b) {
     const unpacked = gunzipSync(buffer, { maxOutputLength: IMPORT_LIMITS.unpackedBytes });
+    if (unpacked.length > 10 * 1024 * 1024 && unpacked.length > Math.max(1, buffer.length) * 100) {
+      throw new Error('압축 비율이 비정상적으로 높아 차단되었습니다.');
+    }
     importArchive(await readTar(unpacked), result, basename(filename)); return result;
   }
   if (ext === '.tar' || buffer.toString('ascii', 257, 262) === 'ustar') { importArchive(await readTar(buffer), result, basename(filename)); return result; }

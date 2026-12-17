@@ -4,6 +4,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import type { Asset, ExportOptions, ExportResult, Preset, Project } from '../shared/types.js';
+import { resolveInsideDir } from './path-safety.js';
 
 export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string }
 
@@ -69,7 +70,7 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
       const buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
       totalBytes += buffer.length;
       if (totalBytes > 500 * 1024 * 1024) throw new Error('내보내기 용량이 500 MB를 넘었습니다. 나누어 내보내 주세요.');
-      const target = path.join(folderPath, ...item.name.split('/'));
+      const target = resolveInsideDir(folderPath, ...item.name.split('/'));
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, buffer, { flag: 'wx' });
       zip.addFile(item.name, buffer);
