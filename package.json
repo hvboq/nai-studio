@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
-    "adm-zip": "^0.5.16",
+    "adm-zip": "^0.6.1",
     "express": "^5.1.0",
     "lucide-react": "^0.468.0",
     "multer": "^2.0.2",
@@ -35,7 +35,6 @@
     "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
-    "@types/adm-zip": "^0.5.7",
     "@types/express": "^5.0.0",
     "@types/multer": "^2.0.0",
     "@types/node": "^24.0.0",
