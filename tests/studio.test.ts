@@ -303,3 +303,148 @@ test('partial saveSettings and styleGenerationSchema preserve boolean and numeri
   assert.equal(store.settings.cfgRescale, 0.25);
   assert.deepEqual(styleGenerationSchema.parse({ model: 'v5-full' }), { model: 'v5-full' });
 });
+
+test('rolling back a project during active generation cancels removed-preset jobs and never leaves them stuck running', async t => {
+  let releaseGenerate!: () => void;
+  let startedGenerate!: () => void;
+  const generateStarted = new Promise<void>(resolve => { startedGenerate = resolve; });
+  const generateDone = new Promise<void>(resolve => { releaseGenerate = resolve; });
+  const { store, studio } = await harness(t, {
+    generate: async () => {
+      startedGenerate();
+      await generateDone;
+      return { buffer: png, mime: 'image/png' };
+    },
+  });
+  store.addAccount('Opus', 'unit-test-rollback-token');
+  const p = project(studio);
+  const snap = studio.createProjectCheckpoint(p.id, { label: 'before custom preset' });
+  const extra = studio.addPreset(p.id, { key: 'extra_pose', label: '추가 포즈', prompt: 'peace sign' });
+  studio.enqueue({ projectIds: [p.id], presetIds: [extra.id] });
+
+  const runningTick = studio.tick();
+  await generateStarted;
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'running');
+
+  // Rollback removes `extra_pose` while its generation is still in flight
+  studio.rollbackProject(p.id, { snapshotId: snap.id });
+  releaseGenerate();
+  await runningTick;
+
+  const finalJob = store.list<Job>('jobs')[0]!;
+  assert.equal(finalJob.status, 'cancelled');
+  assert.ok(finalJob.completedAt);
+
+  // Also test the direct tick() guard if a preset disappears mid-generation without pre-cancellation
+  let releaseDirect!: () => void;
+  let startedDirect!: () => void;
+  const directStarted = new Promise<void>(resolve => { startedDirect = resolve; });
+  const directDone = new Promise<void>(resolve => { releaseDirect = resolve; });
+  const direct = await harness(t, {
+    generate: async () => {
+      startedDirect();
+      await directDone;
+      return { buffer: png, mime: 'image/png' };
+    },
+  });
+  direct.store.addAccount('Opus', 'unit-test-direct-token');
+  const dp = project(direct.studio);
+  const extra2 = direct.studio.addPreset(dp.id, { key: 'vanish_pose', label: '사라질 포즈', prompt: 'wave' });
+  direct.studio.enqueue({ projectIds: [dp.id], presetIds: [extra2.id] });
+  const tick2 = direct.studio.tick();
+  await directStarted;
+  // Simulate preset disappearing directly from stored project mid-flight
+  const storedProj = direct.studio.project(dp.id);
+  direct.store.put('projects', { ...storedProj, presets: storedProj.presets.filter(x => x.id !== extra2.id) });
+  releaseDirect();
+  await tick2;
+  assert.equal(direct.store.list<Job>('jobs')[0]!.status, 'cancelled');
+  assert.ok(direct.store.list<Job>('jobs')[0]!.completedAt);
+});
+
+test('quota rotation marks the job actual failed account exhausted even if activeAccountId changed mid-generation', async t => {
+  let releaseGenerate!: () => void;
+  let startedGenerate!: () => void;
+  const generateStarted = new Promise<void>(resolve => { startedGenerate = resolve; });
+  const generateDone = new Promise<void>(resolve => { releaseGenerate = resolve; });
+  const { store, studio } = await harness(t, {
+    generate: async () => {
+      startedGenerate();
+      await generateDone;
+      throw new NovelAIError('quota', '할당량 소진', 402);
+    },
+  });
+  const a = store.addAccount('계정 A', 'unit-test-quota-A');
+  const b = store.addAccount('계정 B', 'unit-test-quota-B');
+  studio.saveSettings({ model: 'v5-full', autoSwitchAccounts: true });
+  const p = project(studio);
+  studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+
+  const runningTick = studio.tick();
+  await generateStarted;
+  // User manually switches activeAccountId to Account B while Account A is generating
+  store.setMeta('activeAccountId', b.id);
+  releaseGenerate();
+  await runningTick;
+
+  const accounts = store.accounts();
+  const accA = accounts.find(x => x.id === a.id)!;
+  const accB = accounts.find(x => x.id === b.id)!;
+  assert.equal(accA.status, 'exhausted', 'Account A actually failed with quota and must be marked exhausted');
+  assert.equal(accA.unavailable, true);
+  assert.notEqual(accB.status, 'exhausted', 'Account B did not fail and must not be poisoned as exhausted');
+  assert.equal(store.meta('activeAccountId'), b.id);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'queued');
+});
+
+test('deleting an active reference asset invalidates queued jobs cleanly instead of trapping the queue in waiting', async t => {
+  const { store, studio } = await harness(t);
+  store.addAccount('Opus', 'unit-test-ref-del-token');
+  const p = project(studio);
+  const refAsset = await studio.saveAsset(p.id, null, png, 'reference', 'ref.png', false);
+  studio.updateProject(p.id, {
+    references: [{ assetId: refAsset.id, enabled: true, strength: 1, fidelity: 1, mode: 'character' }],
+  });
+  studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id], confirmReferenceAnlas: true });
+  await studio.deleteAsset(refAsset.id);
+
+  await studio.tick();
+  const job = store.list<Job>('jobs')[0]!;
+  assert.equal(job.status, 'failed');
+  assert.equal(store.paused, false);
+});
+
+test('addReferencesFromAssets cleans up created assets on partial failure and enforces the 16-reference cap under concurrency', async t => {
+  const { store, studio } = await harness(t);
+  const p = project(studio);
+  const src1 = await studio.saveAsset(p.id, p.presets[0]!.id, png, 'generated', 'src1.png', true);
+  const src2 = await studio.saveAsset(p.id, p.presets[1]!.id, png, 'generated', 'src2.png', true);
+
+  // Case 1: Delete src2's file on disk so copying [src1, src2] fails on the second item -> src1's newly copied reference asset must not leak!
+  await rm(studio.assetPath(src2.id));
+  const assetsBeforeFail = store.list<Asset>('assets').length;
+  const filesBeforeFail = (await readdir(store.assetsDir)).length;
+  await assert.rejects(() => studio.addReferencesFromAssets(p.id, { assetIds: [src1.id, src2.id] }));
+  assert.equal(store.list<Asset>('assets').length, assetsBeforeFail, 'partial failure must not leak copied reference asset rows');
+  assert.equal((await readdir(store.assetsDir)).length, filesBeforeFail, 'partial failure must not leak copied reference files on disk');
+
+  // Case 2: Concurrent addReferencesFromAssets calls must never exceed the 16-reference cap
+  const extras: Asset[] = [];
+  for (let i = 0; i < 10; i++) {
+    extras.push(await studio.saveAsset(p.id, null, png, 'imported', `seed-${i}.png`, false));
+  }
+  await studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(0, 10).map(a => a.id) });
+  assert.equal(studio.project(p.id).references.length, 10);
+
+  const countBeforeRace = store.list<Asset>('assets').length;
+  const filesBeforeRace = (await readdir(store.assetsDir)).length;
+  const results = await Promise.allSettled([
+    studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(0, 4).map(a => a.id) }),
+    studio.addReferencesFromAssets(p.id, { assetIds: extras.slice(4, 8).map(a => a.id) }),
+  ]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1, 'only one concurrent 4-ref add may succeed from 10 refs');
+  assert.equal(results.filter(r => r.status === 'rejected').length, 1, 'second concurrent add exceeding 16 refs must reject');
+  assert.equal(studio.project(p.id).references.length, 14, 'project.references must never exceed 16');
+  assert.equal(store.list<Asset>('assets').length, countBeforeRace + 4, 'rejected concurrent call must not leak reference asset rows');
+  assert.equal((await readdir(store.assetsDir)).length, filesBeforeRace + 4, 'rejected concurrent call must not leak reference files on disk');
+});

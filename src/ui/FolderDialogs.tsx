@@ -11,7 +11,9 @@ export function FolderSelect({ folders, value, onChange, label = '저장할 폴�
 
 export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClose, onSaved, onRemoved, refresh }: { folder?: ProjectFolder; count: number; styles?: StylePreset[]; onOpenRollback?: () => void; onClose: () => void; onSaved: (folder: ProjectFolder) => void; onRemoved: (id: string) => void; refresh: () => Promise<void> }) {
   const [name, setName] = useState(folder?.name ?? '');
-  const [stylePresetId, setStylePresetId] = useState<string>(folder?.stylePresetId ?? '');
+  const [stylePresetId, setStylePresetId] = useState<string>(() =>
+    folder?.stylePresetId && styles.some(s => s.id === folder.stylePresetId) ? folder.stylePresetId : '',
+  );
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [styleNotice, setStyleNotice] = useState('');
   const [confirmAll, setConfirmAll] = useState(false);

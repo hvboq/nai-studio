@@ -193,46 +193,55 @@ function assertSafeLlmBaseUrl(rawUrl: string, selfPort?: number): void {
   if (err) throw new StudioError(err, 400);
 }
 
-const llmBaseUrlSchema = z.string().trim().min(1).max(500).superRefine((v, ctx) => {
-  const err = validateLlmBaseUrlError(v);
-  if (err) ctx.addIssue({ code: 'custom', message: err });
-});
+function createLlmBaseUrlSchema(selfPort?: number) {
+  return z.string().trim().min(1).max(500).superRefine((v, ctx) => {
+    const err = validateLlmBaseUrlError(v, selfPort);
+    if (err) ctx.addIssue({ code: 'custom', message: err });
+  });
+}
 
-export const llmProfileCreateSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  provider: z.enum(['openai-compatible', 'gemini', 'anthropic']),
-  baseUrl: llmBaseUrlSchema,
-  model: z.string().trim().min(1).max(200),
-  apiKey: z.string().max(4096).default(''),
-  maxTurns: z.number().int().min(1).max(20).optional(),
-  serviceTier: serviceTierSchema.optional(),
-  temperature: temperatureSchema.optional(),
-  topP: topPSchema.optional(),
-  maxTokens: maxTokensSchema.optional(),
-  frequencyPenalty: penaltySchema.optional(),
-  presencePenalty: penaltySchema.optional(),
-  reasoningEffort: reasoningEffortSchema.optional(),
-  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
-  isDefault: z.boolean().optional(),
-}).strict();
+export function createLlmProfileCreateSchema(selfPort?: number) {
+  return z.object({
+    name: z.string().trim().min(1).max(120),
+    provider: z.enum(['openai-compatible', 'gemini', 'anthropic']),
+    baseUrl: createLlmBaseUrlSchema(selfPort),
+    model: z.string().trim().min(1).max(200),
+    apiKey: z.string().max(4096).default(''),
+    maxTurns: z.number().int().min(1).max(20).optional(),
+    serviceTier: serviceTierSchema.optional(),
+    temperature: temperatureSchema.optional(),
+    topP: topPSchema.optional(),
+    maxTokens: maxTokensSchema.optional(),
+    frequencyPenalty: penaltySchema.optional(),
+    presencePenalty: penaltySchema.optional(),
+    reasoningEffort: reasoningEffortSchema.optional(),
+    geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+    isDefault: z.boolean().optional(),
+  }).strict();
+}
 
-export const llmProfilePatchSchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
-  provider: z.enum(['openai-compatible', 'gemini', 'anthropic']).optional(),
-  baseUrl: llmBaseUrlSchema.optional(),
-  model: z.string().trim().min(1).max(200).optional(),
-  apiKey: z.string().max(4096).optional(),
-  maxTurns: z.number().int().min(1).max(20).optional(),
-  serviceTier: serviceTierSchema.optional(),
-  temperature: temperatureSchema.optional(),
-  topP: topPSchema.optional(),
-  maxTokens: maxTokensSchema.optional(),
-  frequencyPenalty: penaltySchema.optional(),
-  presencePenalty: penaltySchema.optional(),
-  reasoningEffort: reasoningEffortSchema.optional(),
-  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
-  isDefault: z.boolean().optional(),
-}).strict();
+export function createLlmProfilePatchSchema(selfPort?: number) {
+  return z.object({
+    name: z.string().trim().min(1).max(120).optional(),
+    provider: z.enum(['openai-compatible', 'gemini', 'anthropic']).optional(),
+    baseUrl: createLlmBaseUrlSchema(selfPort).optional(),
+    model: z.string().trim().min(1).max(200).optional(),
+    apiKey: z.string().max(4096).optional(),
+    maxTurns: z.number().int().min(1).max(20).optional(),
+    serviceTier: serviceTierSchema.optional(),
+    temperature: temperatureSchema.optional(),
+    topP: topPSchema.optional(),
+    maxTokens: maxTokensSchema.optional(),
+    frequencyPenalty: penaltySchema.optional(),
+    presencePenalty: penaltySchema.optional(),
+    reasoningEffort: reasoningEffortSchema.optional(),
+    geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+    isDefault: z.boolean().optional(),
+  }).strict();
+}
+
+export const llmProfileCreateSchema = createLlmProfileCreateSchema();
+export const llmProfilePatchSchema = createLlmProfilePatchSchema();
 
 export const llmRunStartSchema = z.object({
   profileId: z.string().trim().min(1).max(160).optional(),
@@ -964,6 +973,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
 
 export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
+  private readonly deletedRunIds = new Set<string>();
   private readonly retryDelaysMs: readonly number[];
   private readonly sleepDetectGapMs: number;
   private readonly selfPort?: number;
@@ -981,6 +991,7 @@ export class LlmAgentManager {
   }
 
   private persist(studio: Studio, state: LlmRunState) {
+    if (this.deletedRunIds.has(state.id)) return;
     this.updateResumable(state);
     try { studio.store.saveLlmRun(state); } catch { /* ignore if store already closed during test teardown */ }
   }
@@ -1024,6 +1035,11 @@ export class LlmAgentManager {
   }
 
   deleteRun(studio: Studio, runId: string) {
+    this.deletedRunIds.add(runId);
+    if (this.deletedRunIds.size > 200) {
+      const oldest = this.deletedRunIds.values().next().value;
+      if (oldest) this.deletedRunIds.delete(oldest);
+    }
     const entry = this.runs.get(runId);
     if (entry) {
       entry.abort.abort();
@@ -1332,12 +1348,31 @@ export class LlmAgentManager {
     const existing = this.getRun(studio, runId);
     if (existing.status === 'running') return existing;
 
-    const remainingIds = (existing.targetProjectIds ?? []).filter(pid => !(existing.completedProjectIds ?? []).includes(pid));
+    const completedIds = existing.completedProjectIds ?? [];
+    const remainingIds = (existing.targetProjectIds ?? []).filter(pid => !completedIds.includes(pid));
     const remainingTargets: Project[] = [];
+    const deletedIds = new Set<string>();
     for (const pid of remainingIds) {
-      try { remainingTargets.push(studio.project(pid)); } catch { /* skip deleted project */ }
+      try { remainingTargets.push(studio.project(pid)); } catch { deletedIds.add(pid); }
     }
-    if (!remainingTargets.length) throw new StudioError('이미 모든 캐릭터 작업이 완료되었어요.');
+    const prunedTargetIds = (existing.targetProjectIds ?? []).filter(pid => !deletedIds.has(pid));
+    const prunedFailedIds = (existing.failedProjectIds ?? []).filter(pid => !deletedIds.has(pid));
+
+    if (!remainingTargets.length) {
+      if (deletedIds.size > 0 || existing.resumable) {
+        const cleaned: LlmRunState = {
+          ...existing,
+          targetProjectIds: prunedTargetIds,
+          failedProjectIds: prunedFailedIds,
+          totalProjects: prunedTargetIds.length,
+          resumable: false,
+        };
+        const activeEntry = this.runs.get(runId);
+        if (activeEntry) activeEntry.state = cleaned;
+        this.persist(studio, cleaned);
+      }
+      throw new StudioError('이미 모든 캐릭터 작업이 완료되었어요.');
+    }
 
     const profiles = studio.store.listLlmProfiles();
     const profile = profiles.find(p => p.id === existing.profileId) ?? profiles.find(p => p.isDefault) ?? profiles[0];
@@ -1354,7 +1389,9 @@ export class LlmAgentManager {
       status: 'running',
       completedAt: undefined,
       error: undefined,
-      failedProjectIds: (existing.failedProjectIds ?? []).filter(pid => !remainingIds.includes(pid)),
+      targetProjectIds: prunedTargetIds,
+      totalProjects: prunedTargetIds.length,
+      failedProjectIds: prunedFailedIds.filter(pid => !remainingIds.includes(pid)),
       resumable: false,
     };
     this.pushStep(state, { kind: 'info', summary: `남은 ${remainingTargets.length}명 캐릭터부터 이어서 진행해요.` });
@@ -1484,8 +1521,10 @@ export class LlmAgentManager {
       if (res.text.trim()) finalReply = res.text.trim();
       if (!res.toolCalls.length) {
         if (isAbnormalFinishReason(res.finishReason)) {
+          const msg = `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
           this.pushStep(state, { kind: 'error', projectId: project.id, projectName: project.name, summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
-          return finalReply || `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
+          if (!finalReply) throw new Error(msg);
+          return finalReply;
         }
         this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
         return finalReply;

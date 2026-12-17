@@ -180,3 +180,34 @@ test('deleting the source while a Codex result is being stored cannot restore it
   assert.equal(f.studio.preset(f.studio.project(f.projectId), f.presetId).resultAssetId, null);
   assert.equal(f.store.list('assets').length, 0);
 });
+
+test('Codex edit context uses per-character stylePresetId settings and invalidates contextToken when that style changes', async t => {
+  const f = await fixture(t);
+  const style = f.store.put('styles', {
+    id: 'style-char-v5',
+    name: '캐릭터 전용 V5 화풍',
+    stylePrompt: 'artist:character-only-style',
+    qualityPrompt: 'char-quality',
+    suffixPrompt: '',
+    negativePrompt: 'char-global-neg',
+    generation: { model: 'v5-full', background: 'transparent' },
+  });
+  f.studio.updateProject(f.projectId, { stylePresetId: style.id });
+
+  const edit = await getAssetForEdit(f.studio, { assetId: f.source.id });
+  assert.equal(edit.lockedSettings.stylePrompt, 'artist:character-only-style');
+  assert.equal(edit.lockedSettings.model, 'v5-full');
+  assert.equal(edit.lockedSettings.background, 'transparent');
+
+  // Mutating the assigned style preset during edit invalidates contextToken so stale edit is archived only
+  f.store.put('styles', { ...style, stylePrompt: 'artist:updated-character-style' });
+  const imported = await importEditedAsset(f.studio, {
+    sourceAssetId: f.source.id,
+    contextToken: edit.contextToken,
+    imageBase64: editedPng.toString('base64'),
+    summary: '화풍 변경 중 도착한 수정본',
+  });
+  assert.equal(imported.adopted, false);
+  assert.equal(imported.stale, true);
+  assert.equal(f.studio.preset(f.studio.project(f.projectId), f.presetId).resultAssetId, f.source.id);
+});

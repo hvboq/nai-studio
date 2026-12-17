@@ -33,6 +33,16 @@ function isSafeVarKey(key: string): boolean {
   return key.length > 0 && !FORBIDDEN_KEYS.has(key);
 }
 
+function createSafeVarStore(initial?: Record<string, string>): Record<string, string> {
+  const store = Object.create(null) as Record<string, string>;
+  if (initial) {
+    for (const [k, v] of Object.entries(initial)) {
+      if (isSafeVarKey(k)) store[k] = v;
+    }
+  }
+  return store;
+}
+
 function decodeRPack(input: Buffer): Buffer {
   const out = Buffer.allocUnsafe(input.length);
   for (let i = 0; i < input.length; i++) out[i] = RPACK_DECODE_MAP[input[i]!]!;
@@ -43,7 +53,7 @@ function decodeRPack(input: Buffer): Buffer {
 function decodeMsgpack(buf: Buffer): unknown {
   let offset = 0;
   function ensure(n: number) {
-    if (offset + n > buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
+    if (n < 0 || offset + n > buf.length) throw new Error('잘못된 MessagePack 데이터입니다.');
   }
   function read(depth = 0): unknown {
     if (depth > MAX_MSGPACK_DEPTH) throw new Error('MessagePack 중첩 깊이가 너무 깊습니다.');
@@ -386,47 +396,70 @@ function isTruthyCbs(val: string): boolean {
 
 function evalWhenCondition(header: string, vars: Record<string, string>): boolean {
   // Header is after `#when` — e.g. `::keep::1` or `::toggle::OOC` or `::tis::langg::0` or `::not::...`
-  const rawParts = header.split('::').map(p => p.trim()).filter(p => p !== '' && p !== 'keep' && p !== 'legacy');
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  const body = trimmed.startsWith('::') ? trimmed.slice(2) : trimmed;
+  const rawParts = body.split('::').map(p => p.trim());
+  while (rawParts.length && (rawParts[0] === 'keep' || rawParts[0] === 'legacy')) rawParts.shift();
   if (!rawParts.length) return false;
 
   const evalSingle = (parts: string[]): boolean => {
-    if (!parts.length) return false;
-    if (parts[0] === 'not') return !evalSingle(parts.slice(1));
-    if (parts[0] === 'toggle') {
-      const k = `toggle_${parts[1] ?? ''}`;
+    const p = [...parts];
+    while (p.length && (p[0] === 'keep' || p[0] === 'legacy')) p.shift();
+    if (!p.length) return false;
+    if (p[0] === 'not') return !evalSingle(p.slice(1));
+    if (p[0] === 'toggle') {
+      const k = `toggle_${p[1] ?? ''}`;
       return isTruthyCbs(isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0');
     }
-    if (parts[0] === 'tis') {
-      const k = `toggle_${parts[1] ?? ''}`;
-      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') === (parts[2] ?? '');
+    if (p[0] === 'tis') {
+      const k = `toggle_${p[1] ?? ''}`;
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') === (p[2] ?? '');
     }
-    if (parts[0] === 'tisnot') {
-      const k = `toggle_${parts[1] ?? ''}`;
-      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') !== (parts[2] ?? '');
+    if (p[0] === 'tisnot') {
+      const k = `toggle_${p[1] ?? ''}`;
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '0') !== (p[2] ?? '');
     }
-    if (parts[0] === 'var') {
-      const k = parts[1] ?? '';
+    if (p[0] === 'var') {
+      const k = p[1] ?? '';
       return isTruthyCbs(isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '');
     }
-    if (parts[0] === 'vis') {
-      const k = parts[1] ?? '';
-      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') === (parts[2] ?? '');
+    if (p[0] === 'vis') {
+      const k = p[1] ?? '';
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') === (p[2] ?? '');
     }
-    if (parts[0] === 'visnot') {
-      const k = parts[1] ?? '';
-      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') !== (parts[2] ?? '');
+    if (p[0] === 'visnot') {
+      const k = p[1] ?? '';
+      return (isSafeVarKey(k) && Object.hasOwn(vars, k) ? vars[k]! : '') !== (p[2] ?? '');
     }
-    if (parts.length >= 3 && parts[1] === 'is') return parts[0] === parts[2];
-    if (parts.length >= 3 && parts[1] === 'isnot') return parts[0] !== parts[2];
-    return isTruthyCbs(parts[0]!);
+    if (p.length >= 3 && p[1] === 'is') return p[0] === p[2];
+    if (p.length >= 3 && p[1] === 'isnot') return p[0] !== p[2];
+    return isTruthyCbs(p[0]!);
   };
 
-  // Support simple ::and:: / ::or:: chaining
-  const orIdx = rawParts.indexOf('or');
-  if (orIdx > 0) return evalSingle(rawParts.slice(0, orIdx)) || evalWhenCondition(rawParts.slice(orIdx + 1).join('::'), vars);
-  const andIdx = rawParts.indexOf('and');
-  if (andIdx > 0) return evalSingle(rawParts.slice(0, andIdx)) && evalWhenCondition(rawParts.slice(andIdx + 1).join('::'), vars);
-  return evalSingle(rawParts);
+  const findLogicOp = (parts: string[], op: 'or' | 'and'): number => {
+    let i = 0;
+    while (i < parts.length) {
+      if (i > 0 && parts[i] === op) return i;
+      const cur = parts[i];
+      if (cur === 'keep' || cur === 'legacy' || cur === 'not') { i += 1; continue; }
+      if (cur === 'toggle' || cur === 'var') { i += 2; continue; }
+      if (cur === 'tis' || cur === 'tisnot' || cur === 'vis' || cur === 'visnot') { i += 3; continue; }
+      if (i + 2 < parts.length && (parts[i + 1] === 'is' || parts[i + 1] === 'isnot')) { i += 3; continue; }
+      i += 1;
+    }
+    return -1;
+  };
+
+  const evalChain = (parts: string[]): boolean => {
+    const orIdx = findLogicOp(parts, 'or');
+    if (orIdx > 0) return evalChain(parts.slice(0, orIdx)) || evalChain(parts.slice(orIdx + 1));
+    const andIdx = findLogicOp(parts, 'and');
+    if (andIdx > 0) return evalSingle(parts.slice(0, andIdx)) && evalChain(parts.slice(andIdx + 1));
+    return evalSingle(parts);
+  };
+
+  return evalChain(rawParts);
 }
 
 /** Evaluate RisuAI CBS (Curly Braced Syntax) macros inside a prompt template block. */
@@ -434,12 +467,10 @@ export function evaluateCbs(
   template: string,
   variables: Record<string, string>,
   ctx: { char?: string; user?: string; userInput?: string } = {},
+  sharedState?: { vars: Record<string, string>; tempVars: Record<string, string> },
 ): string {
-  const vars: Record<string, string> = Object.create(null) as Record<string, string>;
-  for (const [k, v] of Object.entries(variables)) {
-    if (isSafeVarKey(k)) vars[k] = v;
-  }
-  const tempVars: Record<string, string> = Object.create(null) as Record<string, string>;
+  const vars: Record<string, string> = sharedState ? sharedState.vars : createSafeVarStore(variables);
+  const tempVars: Record<string, string> = sharedState ? sharedState.tempVars : createSafeVarStore();
 
   function evalInlineMacro(inner: string): string {
     const trimmed = inner.trim();
@@ -544,7 +575,7 @@ export function evaluateCbs(
 
   function findBlockEnd(src: string, start: number, kind: 'if' | 'when'): { trueBranch: string; falseBranch: string; endPos: number } {
     let idx = start;
-    let nest = 1;
+    const stack: Array<'if' | 'when'> = [kind];
     let elseStart = -1;
     let elseEnd = -1;
     while (idx < src.length) {
@@ -560,19 +591,25 @@ export function evaluateCbs(
       if (bDepth !== 0) break;
       const tag = src.slice(open + 2, j).trim();
       const nextPos = j + 2;
-      if ((kind === 'if' && /^#if(?:_pure)?(?:\s|$)/i.test(tag)) || (kind === 'when' && /^#when(?:\s|::|$)/i.test(tag))) {
-        nest++;
-      } else if ((kind === 'if' && /^\/if$/i.test(tag)) || (kind === 'when' && /^\/when$/i.test(tag)) || tag === '/') {
-        nest--;
-        if (nest === 0) {
-          if (elseStart !== -1) {
-            return { trueBranch: src.slice(start, elseStart), falseBranch: src.slice(elseEnd, open), endPos: nextPos };
-          }
-          return { trueBranch: src.slice(start, open), falseBranch: '', endPos: nextPos };
-        }
-      } else if (nest === 1 && /^:else$/i.test(tag) && elseStart === -1) {
+      if (/^#if(?:_pure)?(?:\s|$)/i.test(tag)) {
+        stack.push('if');
+      } else if (/^#when(?:\s|::|$)/i.test(tag)) {
+        stack.push('when');
+      } else if (/^\/if$/i.test(tag)) {
+        if (stack[stack.length - 1] === 'if') stack.pop();
+      } else if (/^\/when$/i.test(tag)) {
+        if (stack[stack.length - 1] === 'when') stack.pop();
+      } else if (tag === '/') {
+        stack.pop();
+      } else if (stack.length === 1 && /^:else$/i.test(tag) && elseStart === -1) {
         elseStart = open;
         elseEnd = nextPos;
+      }
+      if (stack.length === 0) {
+        if (elseStart !== -1) {
+          return { trueBranch: src.slice(start, elseStart), falseBranch: src.slice(elseEnd, open), endPos: nextPos };
+        }
+        return { trueBranch: src.slice(start, open), falseBranch: '', endPos: nextPos };
       }
       idx = nextPos;
     }
@@ -623,6 +660,7 @@ export function renderRisuPresetMessages(
   let seenChat = false;
   let activeBlockCount = 0;
   let totalBlockCount = 0;
+  const sharedState = { vars: createSafeVarStore(preset.variables), tempVars: createSafeVarStore() };
 
   for (const block of preset.blocks) {
     if (block.type === 'chat') {
@@ -633,7 +671,7 @@ export function renderRisuPresetMessages(
     // Skip pure {{user_input}} placeholder blocks since real conversation turns already sit at the `chat` slot
     if (/^\{\{\s*user_input\s*\}\}$/i.test(block.text.trim())) continue;
     totalBlockCount++;
-    const evaluated = evaluateCbs(block.text, preset.variables, ctx);
+    const evaluated = evaluateCbs(block.text, preset.variables, ctx, sharedState);
     if (!evaluated) continue;
     activeBlockCount++;
     const entry: RisuStructuredMessage = { role: normalizeBlockRole(block.role), content: evaluated };

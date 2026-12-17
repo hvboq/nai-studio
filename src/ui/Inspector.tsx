@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, ImagePlus, Images, LockKeyhole, Paintbrush, Play, RotateCcw, Save, Trash2, Upload, X } from 'lucide-react';
-import type { Asset, Model, Preset, Project, Reference, StudioState } from '../shared/types';
+import type { Asset, Model, Preset, Project, Reference, Settings, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import type { RequestGenerateFn } from './App';
 import type { RollbackTab } from './RollbackDialog';
@@ -11,13 +11,18 @@ export function Inspector({ designFocus, project, preset, state, refresh, onRequ
   const [tab, setTab] = useState<'preset' | 'character' | 'design'>('preset');
   useEffect(() => { if (preset) setTab('preset'); }, [preset?.id]);
   useEffect(() => { setTab(designFocus ? 'design' : 'preset'); }, [designFocus]);
-  const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
-  return <aside className="inspector"><div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
+  const projectStyle = project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId) ?? null : null;
+  const effectiveSettings: Settings = projectStyle
+    ? { ...state.settings, ...(projectStyle.generation ?? {}), stylePrompt: projectStyle.stylePrompt, qualityPrompt: projectStyle.qualityPrompt, suffixPrompt: projectStyle.suffixPrompt, negativePrompt: projectStyle.negativePrompt }
+    : state.settings;
+  const effectiveModel: Model = effectiveSettings.model;
+  return <aside className="inspector"><div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveSettings={effectiveSettings} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
 }
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
 
-function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
+function PresetForm({ project, preset, state, effectiveSettings, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveSettings: Settings; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
+  const effectiveModel = effectiveSettings.model;
   const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign) });
   const [draft, setDraft] = useState(pick); const [dirty, setDirty] = useState(false); const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   useEffect(() => { if (!dirty) setDraft(pick()); }, [preset.revision]);
@@ -33,24 +38,24 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
       <input value={draft.framing} onChange={event => change('framing', event.target.value)} placeholder="예: cowboy shot, from above, close-up" spellCheck={false} />
       <div className="quick-chip-row">{QUICK_FRAMINGS.map(item => <button type="button" key={item} className={`quick-chip ${draft.framing.trim() === item ? 'active' : ''}`} onClick={() => change('framing', item)}>{item}</button>)}</div>
     </Field>
-    <Field label="개별 배경 태그 (AI 지정용)" hint={state.settings.background === 'ai' ? '배경이 ‘AI 지정’으로 설정되어 있어요. 이 칸의 태그가 프롬프트에 그대로 추가돼요.' : '설정 → 생성 설정에서 배경을 ‘AI 지정’으로 선택하면 이 칸의 배경 태그가 적용돼요.'}>
+    <Field label="개별 배경 태그 (AI 지정용)" hint={effectiveSettings.background === 'ai' ? '배경이 ‘AI 지정’으로 설정되어 있어요. 이 칸의 태그가 프롬프트에 그대로 추가돼요.' : '설정 → 생성 설정에서 배경을 ‘AI 지정’으로 선택하면 이 칸의 배경 태그가 적용돼요.'}>
       <input value={draft.background} onChange={event => change('background', event.target.value)} placeholder="예: pastel pink background, warm sunlight, gradient background" spellCheck={false} />
     </Field>
     <div className="field">
-      <span className="field-label">개별 이미지 크기 {state.settings.allowAnlas ? '(고해상도 허용됨)' : '(무료 범위 기준)'}</span>
+      <span className="field-label">개별 이미지 크기 {effectiveSettings.allowAnlas ? '(고해상도 허용됨)' : '(무료 범위 기준)'}</span>
       <div className="quick-chip-row">
-        <button type="button" className={`quick-chip ${draft.width === null && draft.height === null ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: null, height: null })); setDirty(true); }}>추천 기본 ({state.settings.width}×{state.settings.height})</button>
+        <button type="button" className={`quick-chip ${draft.width === null && draft.height === null ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: null, height: null })); setDirty(true); }}>추천 기본 ({effectiveSettings.width}×{effectiveSettings.height})</button>
         <button type="button" className={`quick-chip ${draft.width === 832 && draft.height === 1216 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 832, height: 1216 })); setDirty(true); }}>세로 832×1216</button>
         <button type="button" className={`quick-chip ${draft.width === 1216 && draft.height === 832 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1216, height: 832 })); setDirty(true); }}>가로 1216×832</button>
         <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1024 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1024, height: 1024 })); setDirty(true); }}>정사각 1024×1024</button>
-        {state.settings.allowAnlas && <>
+        {effectiveSettings.allowAnlas && <>
           <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1536 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1024, height: 1536 })); setDirty(true); }}>고해상도 1024×1536</button>
           <button type="button" className={`quick-chip ${draft.width === 1536 && draft.height === 1024 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1536, height: 1024 })); setDirty(true); }}>고해상도 1536×1024</button>
         </>}
       </div>
       <div className="form-grid compact">
-        <Field label="가로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.width)} value={draft.width ?? ''} onChange={e => change('width', e.target.value === '' ? null : Number(e.target.value))} /></Field>
-        <Field label="세로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.height)} value={draft.height ?? ''} onChange={e => change('height', e.target.value === '' ? null : Number(e.target.value))} /></Field>
+        <Field label="가로"><input type="number" min={64} max={4096} step={64} placeholder={String(effectiveSettings.width)} value={draft.width ?? ''} onChange={e => change('width', e.target.value === '' ? null : Number(e.target.value))} /></Field>
+        <Field label="세로"><input type="number" min={64} max={4096} step={64} placeholder={String(effectiveSettings.height)} value={draft.height ?? ''} onChange={e => change('height', e.target.value === '' ? null : Number(e.target.value))} /></Field>
       </div>
     </div>
     <Field label="고정 Seed (유저 전용)" hint="AI는 멋대로 건드리지 않아요. 비워 두면 매번 새로 뽑아요.">

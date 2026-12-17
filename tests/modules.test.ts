@@ -1,16 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { Store } from '../src/server/store.js';
 import { buildDesignBrief, BUILTIN_WORKFLOW_MODULE_ID, DEFAULT_GUIDE_MODULES, DESIGN_WORKFLOW } from '../src/server/design-workflow.js';
 import { Studio } from '../src/server/studio.js';
+import { createApp } from '../src/server/index.js';
+import { getAssetForEdit } from '../src/server/codex-repair.js';
+import { makeCodexRepairRequest } from '../src/shared/codex-request.js';
+import { FolderDialog } from '../src/ui/FolderDialogs.js';
 import { isNewerVersion, normalizeGithubRepo } from '../src/server/updater.js';
 import { mechanicalPlan } from './helpers.js';
 import sharp from 'sharp';
-import type { GuideModule, Job } from '../src/shared/types.js';
+import type { Asset, GuideModule, Job, StylePreset } from '../src/shared/types.js';
 
 test('default guide modules seed, edit, toggle, and flow into get_design_brief', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-modules-'));
@@ -396,6 +404,254 @@ test('per-character and per-folder style presets respect overwrite flag, and rol
 
     store.close();
   } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('style preset application and per-character resolution preserve global security, agent, queue, and export settings', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-style-preserve-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+
+    // User temporarily unlocks AI style edit + MCP agent call and saves a style preset via AI
+    studio.saveSettings({
+      allowAiStyleEdit: true,
+      allowMcpAgentCall: true,
+      agentSystemPrompt: 'OLD_SYSTEM_PROMPT',
+      githubRepo: 'old/repo',
+      delayMs: 5000,
+      autoSwitchAccounts: false,
+      minQuotaPercent: 15,
+      exportQuality: 65,
+      exportMaxSide: 1024,
+      model: 'v5-full',
+      steps: 24,
+      guidance: 4.5,
+    });
+    const { savedPreset } = studio.updateStylePromptsByAgent({
+      stylePrompt: 'artist:watercolor',
+      qualityPrompt: 'best quality',
+      savePresetName: 'AI 수채화',
+    });
+    assert.ok(savedPreset);
+
+    // Also simulate a legacy style preset already stored in SQLite with polluted global fields
+    const legacyStyle = store.put<StylePreset>('styles', {
+      id: 'legacy-polluted-style',
+      name: '레거시 화풍',
+      stylePrompt: 'artist:legacy',
+      qualityPrompt: 'great quality',
+      suffixPrompt: '',
+      negativePrompt: 'blurry',
+      generation: {
+        model: 'v5-curated',
+        steps: 22,
+        allowAiStyleEdit: true,
+        allowMcpAgentCall: true,
+        agentSystemPrompt: 'LEGACY_PROMPT',
+        githubRepo: 'legacy/repo',
+        delayMs: 9000,
+        autoSwitchAccounts: false,
+        minQuotaPercent: 30,
+        exportQuality: 55,
+        exportMaxSide: 512,
+      },
+    });
+
+    // User now locks down permissions and updates global app preferences
+    studio.saveSettings({
+      allowAiStyleEdit: false,
+      allowMcpAgentCall: false,
+      agentSystemPrompt: 'CURRENT_USER_PROMPT',
+      githubRepo: 'current/repo',
+      delayMs: 2200,
+      autoSwitchAccounts: true,
+      minQuotaPercent: 5,
+      exportQuality: 92,
+      exportMaxSide: 0,
+    });
+
+    // Applying either preset restores generation/style fields WITHOUT unlocking security flags or overwriting global prefs
+    for (const styleId of [savedPreset.id, legacyStyle.id]) {
+      const applied = studio.applyStyle(styleId);
+      assert.equal(applied.allowAiStyleEdit, false, `applyStyle(${styleId}) must not unlock allowAiStyleEdit`);
+      assert.equal(applied.allowMcpAgentCall, false, `applyStyle(${styleId}) must not unlock allowMcpAgentCall`);
+      assert.equal(applied.agentSystemPrompt, 'CURRENT_USER_PROMPT');
+      assert.equal(applied.githubRepo, 'current/repo');
+      assert.equal(applied.delayMs, 2200);
+      assert.equal(applied.autoSwitchAccounts, true);
+      assert.equal(applied.minQuotaPercent, 5);
+      assert.equal(applied.exportQuality, 92);
+      assert.equal(applied.exportMaxSide, 0);
+    }
+    assert.equal(store.settings.stylePrompt, 'artist:legacy');
+    assert.equal(store.settings.model, 'v5-curated');
+    assert.equal(store.settings.steps, 22);
+
+    // Per-character resolution of legacy style preset must also preserve global allowAiStyleEdit=false in design brief
+    const proj = studio.createProject({ name: '보안 캐릭터', sheet: '차분한 인물' });
+    const assigned = studio.updateProject(proj.id, { stylePresetId: legacyStyle.id });
+    const resolved = studio.resolveProjectSettings(assigned);
+    assert.equal(resolved.stylePrompt, 'artist:legacy');
+    assert.equal(resolved.model, 'v5-curated');
+    assert.equal(resolved.allowAiStyleEdit, false);
+    assert.equal(resolved.allowMcpAgentCall, false);
+    assert.equal(resolved.agentSystemPrompt, 'CURRENT_USER_PROMPT');
+    const brief = buildDesignBrief(assigned, resolved, store.list<GuideModule>('modules'));
+    assert.equal(brief.lockedSettings.allowAiStyleEdit, false);
+    assert.equal(brief.instructions.includes('lockedSettings.allowAiStyleEdit is TRUE'), false);
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('project and single-preset rollback prevent duplicate preset IDs and foreign-preset resultAssetId bindings', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-rollback-ids-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#33aa88' } }).png().toBuffer();
+
+    const p = studio.createProject({ name: '롤백 무결성', characterTags: '1girl' });
+    const happyPreset = p.presets.find(x => x.key === 'happy')!;
+    const assetA1 = await studio.saveAsset(p.id, happyPreset.id, png, 'generated', 'happy.png', true);
+
+    // Case 1: Rename preset key happy -> joy, then single-preset rollback for presetKey='happy'
+    studio.updatePreset(p.id, happyPreset.id, { key: 'joy', label: '환희' });
+    const snapBeforeRename = studio.listProjectSnapshots(p.id)[0]!;
+    assert.equal(snapBeforeRename.project.presets.find(x => x.id === happyPreset.id)?.key, 'happy');
+
+    const afterSingle = studio.rollbackProject(p.id, { snapshotId: snapBeforeRename.id, presetKey: 'happy', restoreImageSelections: true }).project;
+    const ids = afterSingle.presets.map(x => x.id);
+    assert.equal(new Set(ids).size, ids.length, 'single-preset rollback must never produce duplicate preset IDs');
+    const joyNow = afterSingle.presets.find(x => x.key === 'joy')!;
+    const happyNow = afterSingle.presets.find(x => x.key === 'happy')!;
+    assert.notEqual(happyNow.id, joyNow.id);
+    assert.equal(joyNow.resultAssetId, assetA1.id);
+    assert.equal(happyNow.resultAssetId, null, 'restored happy preset must not steal joy preset asset');
+    // Codex repair & request still work cleanly on joy's asset
+    assert.equal(makeCodexRepairRequest(afterSingle, store.list<Asset>('assets'), [assetA1.id]).count, 1);
+    await getAssetForEdit(studio, { assetId: assetA1.id });
+
+    // Case 2: Full project rollback to snapBeforeRename should match happyPreset by ID (not by recreated happy key)
+    const afterFull = studio.rollbackProject(p.id, { snapshotId: snapBeforeRename.id, restoreImageSelections: true }).project;
+    const restoredHappy = afterFull.presets.find(x => x.key === 'happy')!;
+    assert.equal(restoredHappy.id, happyPreset.id);
+    assert.equal(restoredHappy.resultAssetId, assetA1.id);
+    assert.equal(store.get<Asset>('assets', assetA1.id)!.presetId, restoredHappy.id);
+
+    // Case 3: Delete preset happy (id=P1, asset=A1), recreate a brand-new happy (id=P2), rollback -> never bind P1's A1 to P2
+    studio.deletePreset(p.id, happyPreset.id);
+    const snapBeforeDelete = studio.listProjectSnapshots(p.id)[0]!;
+    const recreated = studio.addPreset(p.id, { key: 'happy', label: '새 기쁨', prompt: 'grin' });
+    assert.notEqual(recreated.id, happyPreset.id);
+
+    const rolledRecreated = studio.rollbackProject(p.id, { snapshotId: snapBeforeDelete.id, presetKey: 'happy', restoreImageSelections: true }).project;
+    const happyAfter = rolledRecreated.presets.find(x => x.key === 'happy')!;
+    if (happyAfter.resultAssetId) {
+      const boundAsset = store.get<Asset>('assets', happyAfter.resultAssetId)!;
+      assert.equal(boundAsset.presetId, happyAfter.id, 'resultAssetId must always belong to the same presetId');
+    }
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('deleteProject and deleteFolder(deleteProjects=true) remove orphaned asset rows and files on disk', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-delete-assets-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#4466ee' } }).png().toBuffer();
+
+    const folder = studio.createFolder({ name: '삭제 테스트 폴더' });
+    const p1 = studio.createProject({ name: '삭제 대상 1', folderId: folder.id });
+    const p2 = studio.createProject({ name: '삭제 대상 2', folderId: folder.id });
+    const keep = studio.createProject({ name: '유지 대상' });
+
+    const a1Gen = await studio.saveAsset(p1.id, p1.presets[0]!.id, png, 'generated', 'p1.png', true);
+    const a1Ref = await studio.saveAsset(p1.id, null, png, 'reference', 'p1-ref.png', false);
+    const a2Gen = await studio.saveAsset(p2.id, p2.presets[0]!.id, png, 'generated', 'p2.png', true);
+    const keepAsset = await studio.saveAsset(keep.id, keep.presets[0]!.id, png, 'generated', 'keep.png', true);
+
+    const a1GenPath = studio.assetPath(a1Gen.id);
+    const a1RefPath = studio.assetPath(a1Ref.id);
+    const a2GenPath = studio.assetPath(a2Gen.id);
+    const keepPath = studio.assetPath(keepAsset.id);
+    assert.ok(existsSync(a1GenPath) && existsSync(a1RefPath) && existsSync(a2GenPath) && existsSync(keepPath));
+
+    // Delete single project p1
+    studio.deleteProject(p1.id);
+    assert.equal(store.get<Asset>('assets', a1Gen.id), undefined);
+    assert.equal(store.get<Asset>('assets', a1Ref.id), undefined);
+    assert.equal(existsSync(a1GenPath), false, 'deleted project generated asset file must be removed from disk');
+    assert.equal(existsSync(a1RefPath), false, 'deleted project reference asset file must be removed from disk');
+    assert.ok(existsSync(a2GenPath) && existsSync(keepPath));
+
+    // Delete folder with projects (deletes p2)
+    studio.deleteFolder(folder.id, true);
+    assert.equal(store.get<Asset>('assets', a2Gen.id), undefined);
+    assert.equal(existsSync(a2GenPath), false, 'deleteFolder(deleteProjects=true) must remove project asset files from disk');
+    assert.ok(store.get<Asset>('assets', keepAsset.id));
+    assert.ok(existsSync(keepPath));
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('deleting a style preset clears dangling folder/project stylePresetId references and FolderDialog sanitizes deleted style IDs', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-del-style-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const { csrfToken } = await (await fetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const styleRes = await fetch(`${baseUrl}/api/styles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ name: '임시 화풍', stylePrompt: 'artist:temp', qualityPrompt: '', suffixPrompt: '', negativePrompt: '' }),
+    });
+    const style = await styleRes.json() as StylePreset;
+    const folder = studio.createFolder({ name: '화풍 폴더' });
+    const proj = studio.createProject({ name: '화풍 캐릭터', folderId: folder.id });
+    studio.applyFolderStyle(folder.id, { stylePresetId: style.id, overwriteExisting: true });
+    assert.equal(studio.folder(folder.id).stylePresetId, style.id);
+    assert.equal(studio.project(proj.id).stylePresetId, style.id);
+
+    // FolderDialog with a stale/deleted stylePresetId must select "" (default) instead of keeping a dangling UUID
+    const staleFolderHtml = renderToStaticMarkup(React.createElement(FolderDialog, {
+      folder: { ...studio.folder(folder.id), stylePresetId: 'deleted-style-uuid' },
+      count: 1,
+      styles: [],
+      refresh: async () => {},
+      onClose: () => {},
+      onSaved: () => {},
+      onRemoved: () => {},
+    }));
+    assert.match(staleFolderHtml, /<option value="" selected=""/, 'FolderDialog should sanitize dangling stylePresetId to default option');
+
+    // Deleting the style via HTTP must clear dangling stylePresetId on both folder and project
+    const delRes = await fetch(`${baseUrl}/api/styles/${style.id}`, {
+      method: 'DELETE',
+      headers: { 'x-studio-csrf': csrfToken },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(studio.folder(folder.id).stylePresetId, null);
+    assert.equal(studio.project(proj.id).stylePresetId, null);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });

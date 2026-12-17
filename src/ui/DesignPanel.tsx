@@ -4,14 +4,21 @@ import type { Asset, Model, Preset, Project } from '../shared/types';
 import { api } from './api';
 import { Button, CopyButton, Dialog, ErrorNotice, useTask } from './components';
 
+export function resolveDesignSyncStatus(project?: Project, model?: Model): 'missing' | 'checking' | 'outdated' {
+  if (!project?.design) return 'missing';
+  const incompleteEmotions = project.presets.some(preset => preset.enabled && (!preset.prompt.trim() || !preset.interpretation?.trim()));
+  if (incompleteEmotions || project.design.promptPolicyVersion !== 1 || !project.design.promptModel || (model && project.design.promptModel !== model)) {
+    return 'outdated';
+  }
+  return 'checking';
+}
+
 export function useDesignState(project?: Project, model?: Model) {
-  const [status, setStatus] = useState<'missing' | 'checking' | 'outdated' | 'ready'>('missing');
-  const incompleteEmotions = !!project?.presets.some(preset => preset.enabled && (!preset.prompt.trim() || !preset.interpretation?.trim()));
-  const incompleteNaturalLanguage = !!model?.startsWith('v5') && (!project?.characterNaturalLanguage?.trim() || !!project?.presets.some(preset => preset.enabled && !preset.naturalLanguage?.trim()));
+  const syncStatus = resolveDesignSyncStatus(project, model);
+  const [status, setStatus] = useState<'missing' | 'checking' | 'outdated' | 'ready'>(syncStatus);
   useEffect(() => {
     let cancelled = false;
-    if (!project?.design) { setStatus('missing'); return; }
-    if (incompleteEmotions || incompleteNaturalLanguage || project.design.promptPolicyVersion !== 1 || !project.design.promptModel || (model && project.design.promptModel !== model)) { setStatus('outdated'); return; }
+    if (syncStatus !== 'checking' || !project?.design) { setStatus(syncStatus); return; }
     setStatus('checking');
     const expected = project.design.sourceSheetHash;
     void crypto.subtle.digest('SHA-256', new TextEncoder().encode(project.sheet)).then(hash => {
@@ -20,15 +27,16 @@ export function useDesignState(project?: Project, model?: Model) {
       setStatus(actual === expected ? 'ready' : 'outdated');
     }).catch(() => { if (!cancelled) setStatus('outdated'); });
     return () => { cancelled = true; };
-  }, [project?.id, project?.sheet, project?.design?.sourceSheetHash, project?.design?.promptPolicyVersion, project?.design?.promptModel, model, incompleteNaturalLanguage, incompleteEmotions]);
+  }, [syncStatus, project?.id, project?.sheet, project?.design?.sourceSheetHash]);
   return status;
 }
 
 export function isOutdatedAsset(asset: Asset | undefined, project: Project, preset: Preset) {
   if (!asset?.generation) return !!asset?.stale;
-  return !!asset.stale || (!!project.characterTags.trim() && !asset.generation.prompt.includes(project.characterTags))
+  const detached = Boolean(preset.detachCharacterDesign);
+  return !!asset.stale || (!detached && !!project.characterTags.trim() && !asset.generation.prompt.includes(project.characterTags))
     || (!!preset.prompt.trim() && !asset.generation.prompt.includes(preset.prompt))
-    || (asset.generation.settings.model.startsWith('v5') && [project.characterNaturalLanguage, preset.naturalLanguage].some(value => !!value?.trim() && !asset.generation!.prompt.includes(value)));
+    || (asset.generation.settings.model.startsWith('v5') && [detached ? undefined : project.characterNaturalLanguage, preset.naturalLanguage].some(value => !!value?.trim() && !asset.generation!.prompt.includes(value)));
 }
 
 export function DesignRequestButton({ project, variant = 'default' }: { project: Project; variant?: 'default' | 'primary' | 'ghost' }) {

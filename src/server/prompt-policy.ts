@@ -5,7 +5,7 @@ type PromptPlan = {
   targetModel: Model;
   design?: CharacterDesignInput;
   negativeTags?: string;
-  presets: { key: string; prompt: string; framing?: string; background?: string; naturalLanguage?: string; negativePrompt?: string }[];
+  presets: { key: string; prompt: string; framing?: string; background?: string; naturalLanguage?: string; negativePrompt?: string; detachCharacterDesign?: boolean }[];
 };
 export interface PromptIssue { field: string; severity: 'error' | 'review'; message: string }
 
@@ -67,8 +67,9 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
       ...tagIssues(preset.negativePrompt ?? '', `${field}.negativePrompt`, allowBackground),
       ...naturalLanguageIssues(preset.naturalLanguage ?? '', `${field}.naturalLanguage`, allowBackground),
     );
-    const positive = bareTags(`${commonTags}, ${preset.prompt}`);
-    const negative = bareTags(`${plan.negativeTags ?? ''}, ${preset.negativePrompt ?? ''}`);
+    const detached = Boolean(preset.detachCharacterDesign);
+    const positive = bareTags(detached ? preset.prompt : `${commonTags}, ${preset.prompt}`);
+    const negative = bareTags(detached ? (preset.negativePrompt ?? '') : `${plan.negativeTags ?? ''}, ${preset.negativePrompt ?? ''}`);
     for (const tag of positive) if (negative.has(tag)) issues.push({ field, severity: 'review', message: `“${tag}”가 캐릭터의 긍정·부정 지시에 동시에 있어요. 의도한 표현인지 확인하세요.` });
     for (const [a, b] of [['open mouth', 'closed mouth'], ['eyes closed', 'wide-eyed'], ['tareme', 'tsurime'], ['looking at viewer', 'averting eyes']]) {
       if (positive.has(a!) && positive.has(b!)) issues.push({ field, severity: 'review', message: `“${a}”와 “${b}”가 함께 있어요. 고정 구조와 일시적인 감정을 구분하고 의도한 비대칭이 아니라면 정리하세요.` });

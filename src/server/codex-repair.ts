@@ -29,7 +29,7 @@ function context(studio: Studio, sourceAssetId: string) {
   if (!asset) throw new StudioError('수정할 원본 이미지를 찾을 수 없습니다.', 404);
   if (!asset.presetId) throw new StudioError('감정 프리셋에 연결된 이미지만 수정할 수 있습니다.');
   const project = studio.project(asset.projectId), preset = studio.preset(project, asset.presetId);
-  const lockedSettings = studio.store.settings;
+  const lockedSettings = studio.resolveProjectSettings(project);
   // Other presets can be repaired independently; only this preset and shared design/settings matter.
   const fingerprint = {
     asset: { id: asset.id, projectId: asset.projectId, presetId: asset.presetId, url: asset.url, width: asset.width, height: asset.height },
